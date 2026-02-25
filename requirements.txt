@@ -1,0 +1,32 @@
+# Core data processing
+polars>=1.20
+pandas>=2.2
+pyarrow>=18.0
+
+# Modeling
+prophet>=1.1.6
+xgboost>=2.1
+scikit-learn>=1.6
+optuna>=4.0
+shap>=0.46
+
+# Deep learning
+torch>=2.2
+lightning>=2.2
+pytorch-forecasting>=1.0
+
+# Weather / holidays
+holidays>=0.63
+
+# Visualization
+matplotlib>=3.9
+seaborn>=0.13
+
+# Utilities
+requests>=2.32
+tqdm>=4.67
+python-dotenv>=1.0
+
+# Analysis
+statsmodels>=0.14
+scipy>=1.14
