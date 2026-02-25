@@ -2,7 +2,7 @@
        download-ems download-weather download-holidays download-flu \
        clean-data aggregate features create-sample \
        model-prophet model-xgboost model-regression model-lstm model-tft \
-       viz-eda viz-models viz-eval
+       viz-eda viz-models viz-eval paper
 
 # Configuration
 PYTHON = .venv/bin/python
@@ -114,3 +114,9 @@ clean:
 
 clean-models:
 	rm -rf results/models/* results/evaluation/*
+
+# ============================================================
+# Paper compilation
+# ============================================================
+paper:
+	$(MAKE) -C paper all

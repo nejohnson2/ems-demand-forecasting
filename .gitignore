@@ -20,3 +20,19 @@ notebooks/*.ipynb
 # Model artifacts
 *.pkl
 *.joblib
+
+# LaTeX build artifacts
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz
+paper/*.spl
+paper/figures/fig*.pdf
+paper/figures/fig*.png
+
+# Lightning logs (training artifacts)
+lightning_logs/

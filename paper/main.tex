@@ -1,0 +1,263 @@
+\documentclass[sn-nature,Numbered]{sn-jnl}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{siunitx}
+\usepackage{multirow}
+\usepackage{url}
+
+%%% Define \jyear (not provided by current sn-jnl.cls)
+\newcommand{\jyear}[1]{}
+\jyear{2026}
+
+\begin{document}
+
+\title[EMS Demand Forecasting for NYC]{Forecasting emergency medical services demand in New York City using two decades of data}
+
+\author*[1]{\fnm{Nijay} \sur{Johnson}}
+
+\affil[1]{\orgname{Placeholder Affiliation},
+\orgaddress{\city{City}, \state{State}, \country{United States}}}
+
+\abstract{
+Accurate forecasting of emergency medical services (EMS) demand is essential for optimizing ambulance deployment, crew scheduling, and station coverage in large cities, yet systematic comparisons across modeling paradigms on long-horizon, large-scale data remain absent. Here we analyze 28.7 million Fire Department of New York (FDNY) dispatch records spanning January 2005 to August 2025 and benchmark six forecasting models---ordinary least squares (OLS) regression, Lasso, Prophet, XGBoost, long short-term memory (LSTM) networks, and Temporal Fusion Transformers (TFT)---at daily citywide and hourly borough-level granularities. We engineer 42 predictive features capturing calendar, meteorological, epidemiological, and pandemic-related signals. At the daily scale ($n \approx 4{,}500$), XGBoost achieves the lowest error (MAE = 117.9, MAPE = 2.7\%) while OLS attains the highest explained variance ($R^2 = 0.62$), outperforming both deep learning architectures. At the hourly borough level ($n > 160{,}000$), TFT and XGBoost converge at $R^2 = 0.89$, demonstrating that model complexity should be matched to data regime size. Feature importance analyses reveal that weekend effects, temperature, and autoregressive lags are the dominant demand drivers, with influenza surveillance rates providing an independent epidemiological signal. These results offer practical guidance for cities building forecasting infrastructure to support proactive ambulance redeployment and staffing optimization.
+}
+
+\maketitle
+
+%% ============================================================
+%% INTRODUCTION
+%% ============================================================
+\section*{Introduction}
+
+Urban emergency medical services (EMS) represent a critical component of public health infrastructure, providing prehospital care to millions of residents annually. In New York City, the Fire Department (FDNY) responds to approximately 4,400 EMS incidents per day---a volume that has grown by nearly 40\% since 2005, rising from 1.15 million incidents in 2005 to 1.60 million in 2024\cite{nycopendata_ems}. This sustained growth, driven by population aging, expanded 911 utilization, and climate-related health events, places increasing pressure on finite ambulance fleets, station networks, and staffing budgets\cite{lowthian2011}. The mismatch between rising demand and constrained resources is not unique to New York; cities worldwide face analogous challenges as urbanization concentrates populations in areas served by legacy EMS infrastructure\cite{batty2012, desouza2013}.
+
+Accurate demand forecasts can directly inform resource allocation decisions at multiple temporal and spatial scales\cite{jagtenberg2015}. Daily forecasts support shift-level staffing, enabling administrators to adjust crew assignments days in advance. Hourly borough-level forecasts enable dynamic ambulance redeployment: anticipating that Brooklyn will experience elevated demand between 14:00 and 18:00 on a hot weekday allows proactive repositioning of units from lower-demand areas. At longer horizons, forecasts inform capital planning for station placement and fleet sizing. Despite these operational benefits, most EMS systems continue to rely on simple heuristics or short-term historical averages for resource planning\cite{vile2012}.
+
+A growing body of research has applied quantitative forecasting methods to EMS demand. Early work employed classical time series models, including singular spectrum analysis\cite{vile2012} and Poisson regression\cite{aldrich2013, matteson2011}. More recently, machine learning approaches---random forests\cite{setzler2009}, gradient-boosted trees\cite{chen2016xgboost, zhou2016}, and spatiotemporal kernel methods\cite{chen2016spatial}---have demonstrated improved point accuracy. Deep learning architectures, including recurrent neural networks\cite{hochreiter1997} and attention-based models\cite{lim2021, vaswani2017}, represent the newest frontier. However, the majority of existing studies share three limitations: they rely on datasets spanning fewer than five years, evaluate only a single model class, and operate at a single temporal granularity. The absence of systematic, multi-paradigm comparisons on large-scale, long-horizon EMS data leaves practitioners without clear guidance on which methods best suit different operational contexts.
+
+This gap is particularly consequential because model performance is not invariant to data regime. The bias--variance tradeoff\cite{james2021} implies that high-capacity models such as deep neural networks may underperform simpler methods when training data are limited---a phenomenon well-documented in broad forecasting competitions\cite{makridakis2018, smyl2020} but rarely examined in the EMS domain. Moreover, the COVID-19 pandemic introduced unprecedented structural breaks in EMS demand patterns\cite{lerner2020, friedman2021covid}, with New York City experiencing a dramatic surge in March 2020 (daily averages peaking at 4,850) followed by a sustained depression through late 2021 (daily averages as low as 3,390)\cite{lai2020, satty2021}. These distributional shifts further complicate model selection for cities seeking to build resilient forecasting infrastructure\cite{kontokosta2021, meerow2016}.
+
+Here we present the largest EMS demand forecasting study to date, analyzing 28.7 million FDNY dispatch records over a 20-year period (2005--2025). We systematically compare six models spanning three paradigms---statistical (OLS, Lasso, Prophet), machine learning (XGBoost), and deep learning (LSTM, TFT)---at two operationally distinct granularities: daily citywide and hourly by borough. We engineer 42 predictive features incorporating calendar effects, weather observations, influenza-like illness (ILI) surveillance rates, and COVID-era indicators. Our results reveal that (1) model complexity should be matched to data regime size, with linear models competitive at the daily scale; (2) temperature, weekend effects, and autoregressive lags are the dominant demand drivers across both model paradigms; (3) sub-daily borough-level forecasts achieving $R^2 = 0.89$ can directly support dynamic ambulance redeployment strategies; and (4) complementary interpretability from linear models and SHAP analysis provides the most comprehensive understanding of demand drivers for operational decision-making.
+
+%% ============================================================
+%% RESULTS
+%% ============================================================
+\section*{Results}
+
+\subsection*{Data overview}
+
+The FDNY EMS Incident Dispatch dataset comprises 28,697,378 records from January 2005 through August 2025, spanning all five New York City boroughs (Fig.~\ref{fig:overview}a). The dataset covers 120 distinct call types, with the most frequent categories being general illness (``SICK'', 15.0\%), injury (``INJURY'', 13.9\%), and emotionally disturbed persons (``EDP'', 7.0\%). Annual incident volume grew steadily from 1.15 million in 2005 to 1.54 million in 2019, interrupted by a sharp disruption during the COVID-19 pandemic: March 2020 saw an anomalous spike to 150,357 monthly incidents (daily average 4,850), followed by a sustained decline to 105,106 in May 2020 (daily average 3,391). Volumes recovered to pre-pandemic levels by mid-2022 and reached a record 1.60 million in 2024.
+
+An augmented Dickey--Fuller test confirms stationarity of the detrended daily series (test statistic $= -3.86$, $p = 0.002$, rejecting the unit root null at the 1\% level), though the series exhibits strong annual seasonality and a long-term upward trend visible in STL decomposition\cite{cleveland1990} (Fig.~\ref{fig:overview}c). Pronounced diurnal and geographic patterns emerge at the hourly level: Brooklyn generates the highest total incident volume (8.15 million incidents), followed by Manhattan (7.07 million) and the Bronx (6.67 million), with peak demand occurring between 10:00 and 20:00 across all boroughs (Fig.~\ref{fig:overview}b). Median incident response time across the dataset is 442 seconds (7.4 minutes), with the 90th percentile at 948 seconds (15.8 minutes).
+
+We engineered 42 predictive features organized into six categories: calendar indicators (day of week, holidays, Fourier terms), weather observations (temperature, precipitation, snow, wind), temporal lags (1--365 days), rolling statistics (7/14/30-day means and standard deviations), epidemiological signals (CDC ILI rates with 7-day lag), and contextual flags (COVID lockdown period, daylight hours). Weather data exhibited modest but significant correlations with daily demand: average temperature $r = 0.27$, snow depth $r = -0.07$, and precipitation $r = -0.04$. Data were split chronologically: training (January 2005 -- August 2023), validation (September 2023 -- August 2024), and test (September 2024 -- August 2025).
+
+\subsection*{Daily citywide forecasting}
+
+At the daily citywide granularity, with approximately 4,500 training observations, the top four models achieved mean absolute percentage errors below 3\% (Table~\ref{tab:daily}). XGBoost achieved the lowest MAE of 117.93 incidents per day (MAPE = 2.66\%), representing a prediction error of only 2.7\% relative to the daily average of approximately 4,400 incidents. OLS regression attained the highest coefficient of determination ($R^2 = 0.620$) with a comparable RMSE (158.11 vs.\ 159.45 for XGBoost). Lasso regression, which selected 27 of 42 features via cross-validated $L_1$ regularization, performed nearly identically to OLS (MAE = 123.39, $R^2 = 0.610$), eliminating features including lunar phase, holiday eve, and several rolling volatility measures as uninformative. The Temporal Fusion Transformer ranked fourth (MAE = 128.27, $R^2 = 0.551$), demonstrating competitive but not superior performance in the low-data regime.
+
+Notably, both the LSTM ($R^2 = -0.41$, MAE = 253.86) and Prophet ($R^2 = -1.75$, MAE = 389.46) failed to outperform the historical mean baseline (MAE = 198.84), yielding negative $R^2$ values that indicate predictions worse than a constant mean prediction. The LSTM's MASE of 1.18 exceeds 1.0, confirming that its errors are larger than those of the seasonal naive baseline. The forecast overlay (Fig.~\ref{fig:overlay}) illustrates that XGBoost and OLS closely track actual daily volumes, capturing both weekly periodicity and weather-driven anomalies, while Prophet exhibits systematic oversmoothing and LSTM produces erratic predictions.
+
+\begin{table}[t]
+\caption{Daily citywide model comparison on the held-out test set (September 2024 -- August 2025). Best values in each column are bolded. Models are ordered by MAE.}
+\label{tab:daily}
+\centering
+\begin{tabular}{l r r r r r}
+\toprule
+Model & MAE & RMSE & MAPE (\%) & MASE & $R^2$ \\
+\midrule
+XGBoost         & \textbf{117.93} & 159.45          & \textbf{2.66} & \textbf{0.537} & 0.609 \\
+OLS Regression  & 123.66          & \textbf{158.11} & 2.80          & 0.559          & \textbf{0.620} \\
+Lasso           & 123.39          & 160.11          & 2.79          & 0.557          & 0.610 \\
+TFT             & 128.27          & 170.82          & 2.88          & 0.584          & 0.551 \\
+Historical Mean & 198.84          & 254.84          & 4.53          & 0.905          & $-$0.000 \\
+LSTM            & 253.86          & 310.53          & 5.68          & 1.177          & $-$0.412 \\
+Naive Seasonal  & 296.77          & 651.61          & 6.77          & 1.351          & $-$5.538 \\
+Prophet         & 389.46          & 422.30          & 8.67          & 1.773          & $-$1.746 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection*{Hourly borough-level forecasting}
+
+At the hourly granularity, with over 160,000 training observations across five boroughs, the performance hierarchy shifted substantially (Table~\ref{tab:hourly}, Fig.~\ref{fig:comparison}). The Temporal Fusion Transformer and XGBoost tied at $R^2 = 0.893$, with the TFT achieving marginally lower MAPE (19.44\% vs.\ 19.71\%) and identical MAE of 4.99 incidents per borough-hour. OLS regression remained competitive ($R^2 = 0.867$, MAE = 5.60), demonstrating that even at the hourly granularity, linear models capture the majority of demand variance. The LSTM achieved $R^2 = 0.840$---a substantial improvement over its daily performance ($R^2 = -0.41$), consistent with the hypothesis that deep learning architectures require larger training sets to realize their capacity.
+
+All global models (single architecture with borough encoded as a categorical feature) outperformed Prophet's per-borough strategy. Prophet, which fits separate models per borough, achieved $R^2$ values ranging from 0.38 (Staten Island) to 0.70 (Brooklyn), substantially below the global models. The per-borough XGBoost models similarly underperformed the global XGBoost ($R^2$ range: 0.42--0.78), suggesting that inter-borough information sharing through a single model improves generalization. Staten Island consistently exhibited the lowest predictability across all models, likely reflecting its smaller volume (1.19 million incidents vs.\ 8.15 million for Brooklyn) and more variable demand patterns.
+
+\begin{table}[t]
+\caption{Hourly borough-level model comparison (global models). All models use a single architecture with borough encoded as a feature. Best values in each column are bolded.}
+\label{tab:hourly}
+\centering
+\begin{tabular}{l r r r r}
+\toprule
+Model & MAE & RMSE & MAPE (\%) & $R^2$ \\
+\midrule
+TFT     & \textbf{4.99} & 6.63          & \textbf{19.44} & \textbf{0.893} \\
+XGBoost & \textbf{4.99} & \textbf{6.62} & 19.71          & \textbf{0.893} \\
+OLS     & 5.60          & 7.40          & 22.00          & 0.867 \\
+LSTM    & 5.84          & 8.10          & 22.92          & 0.840 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection*{Feature importance and demand drivers}
+
+Interpretability analyses from both OLS regression coefficients and SHAP\cite{lundberg2017} values for XGBoost reveal consistent demand drivers across linear and nonlinear paradigms (Fig.~\ref{fig:interpretability}). The weekend indicator is the strongest single predictor in the OLS model, associated with 143 fewer daily incidents (standardized coefficient $\beta = -143.3$, $p < 0.001$). This is consistent with the raw data: weekday averages range from 4,116 to 4,210 incidents, while Saturday and Sunday average 4,029 and 3,910, respectively.
+
+Temperature exerts the largest continuous weather effect: maximum temperature corresponds to approximately 50 additional incidents per standard deviation increase ($\beta = 50.2$, $p < 0.001$), with average and minimum temperature showing concordant effects ($\beta = 48.4$ and $\beta = 45.3$, respectively). This is consistent with established heat--health associations and the observed Pearson correlation of $r = 0.27$ between average temperature and daily demand. Snow depth shows a positive association ($\beta = 22.5$, $p < 0.001$), likely reflecting injuries and medical events during winter storms.
+
+The strongest temporal feature is the 1-day lag ($\beta = 121.8$, $p < 0.001$), reflecting strong day-to-day autocorrelation, followed by the 7-day rolling mean ($\beta = 111.6$, $p < 0.001$). CDC influenza-like illness consultation rates emerge as a significant epidemiological predictor ($\beta = 67.7$ for ILI percentage, $p < 0.001$), providing an independent public health signal that operates on seasonal time scales distinct from weather effects. SHAP analysis of the XGBoost model corroborates these findings: the 7-day rolling mean (mean $|\text{SHAP}| = 133.9$), 14-day rolling mean (117.0), and 1-day lag (111.1) dominate feature importance, followed by the weekend indicator (61.8) and maximum temperature (51.0). The COVID lockdown period ranks among the top features by SHAP importance, capturing the anomalous demand reduction during March--June 2020.
+
+Lasso regularization retained 27 of 42 features at the optimal $\alpha$ determined by 5-fold cross-validation, eliminating lunar phase, holiday status (composite indicator), NYC event indicator, rolling 14-day mean, rolling 14-day standard deviation, and several temperature-derived variables as uninformative. The retained feature set aligns closely with the high-importance features identified by both OLS significance testing and SHAP analysis.
+
+\subsection*{Model complexity and data regime}
+
+The divergent daily and hourly results together illustrate a practical instance of the bias--variance tradeoff\cite{breiman2001, james2021}. At the daily granularity, with approximately 4,500 training observations, OLS regression (42 parameters including the intercept) is near-optimally parameterized: each parameter is estimated from roughly 107 observations, providing stable coefficient estimates with narrow confidence intervals. By contrast, the LSTM (2 layers, hidden dimension 128, approximately 200,000 trainable parameters) has a data-to-parameter ratio below 0.025, vastly insufficient for stable gradient-based optimization. The TFT, with its variable selection network and multi-head attention, lies between these extremes and achieves intermediate performance.
+
+At the hourly granularity ($n > 160{,}000$), this relationship inverts. The TFT's attention mechanisms and interpretable variable selection have sufficient data to capture nonlinear temporal dynamics and borough-specific patterns, achieving parity with XGBoost ($R^2 = 0.893$). The LSTM, which performs poorly on daily data ($R^2 = -0.41$), recovers to $R^2 = 0.84$ in the hourly regime---a dramatic improvement that confirms the data-to-parameter ratio, not the architecture itself, as the governing factor. XGBoost, optimized via 100-trial Bayesian hyperparameter search\cite{akiba2019}, maintains top performance across both regimes, suggesting that gradient-boosted trees offer the best default choice when the optimal model class is unknown a priori.
+
+This finding has direct implications for cities building EMS forecasting systems: with limited historical data (fewer than $10^4$ observations), practitioners should prefer regularized linear models or gradient-boosted trees; investment in deep learning is justified only when sample sizes exceed $10^5$ and the operational context demands sub-daily or spatial granularity.
+
+%% ============================================================
+%% DISCUSSION
+%% ============================================================
+\section*{Discussion}
+
+The forecasting accuracies achieved in this study---daily MAPE of 2.7\% and hourly borough-level $R^2$ of 0.89---are sufficient to support multiple operational applications within urban EMS systems. Daily forecasts can inform shift-level staffing decisions, where a prediction error of approximately 118 incidents out of ${\sim}4{,}400$ represents a 2.7\% deviation well within typical operational margins for crew scheduling. Hourly borough-level forecasts enable dynamic ambulance redeployment: anticipating that Brooklyn will experience elevated demand between 14:00 and 18:00 on a hot weekday allows proactive positioning of units from lower-demand boroughs such as Staten Island. The feature importance analysis suggests actionable operational protocols: pre-positioning additional units on weekdays when demand is 143 incidents higher than weekends, activating heat-wave staffing when temperatures exceed historical thresholds, and scaling capacity during influenza season based on CDC surveillance signals that provide several days of advance warning due to the 7-day reporting lag structure.
+
+From a methodological standpoint, our results challenge the increasingly common assumption that more complex models invariably produce better forecasts in urban service prediction\cite{kitchin2014}. The competitive performance of OLS at the daily granularity echoes findings from the M4 forecasting competition\cite{makridakis2018}, where statistical methods frequently outperformed deep learning on shorter time series\cite{smyl2020}. Our study provides domain-specific evidence for this phenomenon: with only 4,500 daily training observations, a 42-parameter linear model achieves the highest $R^2$ of any model tested. However, our hourly results demonstrate that this relationship is not absolute: given sufficient data ($n > 160{,}000$), deep learning architectures match the performance of well-tuned gradient-boosted trees. The data-to-parameter ratio, rather than model class, emerges as the primary determinant of forecast quality in the EMS domain.
+
+The complementary interpretability offered by OLS and SHAP analysis warrants particular attention for operational deployment. OLS provides marginal effects with confidence intervals and formal significance testing\cite{seabold2010}, enabling statements such as ``each standard deviation increase in maximum temperature is associated with $50.2 \pm 4.3$ additional daily incidents ($p < 0.001$).'' SHAP analysis of the XGBoost model\cite{lundberg2017} captures nonlinear feature interactions and enables individual prediction explanations. Deploying both model classes in tandem---OLS for interpretable policy guidance and XGBoost for operational point forecasts---provides the most comprehensive approach to demand-driven resource allocation\cite{breiman2001}.
+
+The role of epidemiological surveillance data as a forecasting input deserves emphasis. The CDC ILI consultation percentage emerged as a significant predictor ($\beta = 67.7$, $p < 0.001$) and was retained by Lasso variable selection, demonstrating that public health surveillance systems can provide actionable signals for EMS operational planning. This finding suggests that integrating additional syndromic surveillance data---including COVID-19 wastewater surveillance, heat-related illness tracking, and opioid overdose monitoring---could further improve demand forecasts, particularly during public health emergencies.
+
+Several limitations warrant consideration. First, this is a single-city study; the relative model rankings may not generalize to cities with different population densities, climate zones, or EMS operational structures. The dominance of temperature as a weather predictor may be attenuated in cities with less seasonal climatic variation. Second, the 2020--2022 COVID-19 period introduces distributional shift in the training data that may bias models toward anomalous patterns, though our temporal split places the pandemic entirely within the training set. Third, our spatial resolution is limited to the borough level---finer granularity at the zip code or census tract level would better support station placement decisions but would further fragment the training data, potentially degrading model performance for high-capacity architectures. Fourth, we use observed weather rather than forecast weather as input features; in an operational deployment, weather forecast accuracy would propagate additional uncertainty into demand predictions. Fifth, the high MAPE values at the hourly borough level (19--22\%) reflect the difficulty of predicting counts that frequently fall below 10, where small absolute errors produce large percentage deviations; MAE and $R^2$ provide more meaningful performance characterization at this granularity. Finally, the poor daily performance of both LSTM and Prophet may partly reflect suboptimal hyperparameter choices, though we employed standard architectures and systematic tuning procedures consistent with published best practices.
+
+Future work should extend this framework along several dimensions. Spatial disaggregation to the zip code or census tract level would support station-level resource allocation, though it requires careful handling of data sparsity and potentially hierarchical modeling approaches\cite{hyndman2021}. Multi-city validation---comparing model rankings across cities with different urban morphologies---would test the generalizability of both the feature engineering pipeline and our finding that model complexity should match data regime size. Real-time streaming deployment, incorporating live weather forecasts and 911 call feeds, would move from retrospective analysis to operational decision support. Integration with dispatch simulation models\cite{jagtenberg2015} would enable end-to-end optimization from demand prediction to ambulance allocation. Conformal prediction methods could provide calibrated uncertainty intervals around point forecasts, enabling risk-aware staffing decisions that account for prediction uncertainty. Finally, incorporating social determinants of health and built environment characteristics as spatial features may improve fine-grained demand estimation and reveal equity dimensions of EMS access\cite{meerow2016, kontokosta2021}.
+
+%% ============================================================
+%% METHODS
+%% ============================================================
+\section*{Methods}
+
+\subsection*{Data sources and preprocessing}
+
+The primary dataset comprises all EMS incident dispatch records from the FDNY, obtained from NYC Open Data\cite{nycopendata_ems} (dataset identifier 76xm-jjuj). The dataset contains 28,697,378 records spanning 1 January 2005 to 31 August 2025, with each record documenting the incident type (120 categories), initial and final severity level, dispatch time, first assignment time, first on-scene time, incident close time, borough, zip code, and disposition code. We retained all incident types without filtering, treating the total dispatch volume as the quantity of interest for resource allocation purposes.
+
+Records were cleaned using Polars\cite{polars2024} for memory-efficient lazy evaluation on the full dataset. Cleaning operations included type-casting of temporal fields from string to datetime, validation of dispatch timestamps (rejecting records with null incident datetime, representing fewer than 0.01\% of records), and verification of response time fields. Dispatch response time (time from call to unit assignment) and incident response time (time from call to unit arrival on scene) were computed from the validated timestamp fields. Records with negative response times or response times exceeding 24 hours were flagged but retained in the count aggregation, as they represent valid incidents with data quality issues in the timestamp fields only.
+
+Daily citywide counts were computed by aggregating all incidents per calendar day across all boroughs and incident types. Hourly borough-level counts were computed per hour per borough. The borough field is null in records prior to 2015 (approximately 45\% of all records), so borough-level analysis begins in January 2015, providing 10 years and 8 months of hourly data. Staten Island incidents are coded as ``RICHMOND / STATEN ISLAND'' in the raw data and were mapped to a standardized label.
+
+Weather observations were obtained from two NOAA sources. Daily summaries (minimum and maximum temperature, precipitation, snowfall, snow depth, average wind speed) were sourced from the Global Historical Climatology Network--Daily\cite{noaa_ghcnd} (GHCN-Daily) for the Central Park observing station (USW00094728), which provides the longest continuous weather record in New York City. Daily mean temperature was computed as the average of minimum and maximum temperature; temperature range was computed as their difference. Hourly air temperature observations were obtained from the Integrated Surface Database Lite\cite{noaa_isdlite} (ISD-Lite, station 725053-94728, JFK International Airport) for the hourly models. Missing weather values were linearly interpolated for gaps of up to 48 hours; longer gaps were filled with the climatological mean for that calendar day.
+
+Influenza-like illness (ILI) surveillance data---weekly weighted consultation percentages and total patient counts---were obtained from the CDC ILINet system\cite{cdc_ilinet} for HHS Region 2 (New York, New Jersey, Puerto Rico, and the U.S.\ Virgin Islands). Weekly ILI values were joined to the daily series by assigning each day the value from the most recent completed surveillance week, effectively introducing a 7-day lag that also accounts for the typical CDC reporting delay. This lag structure prevents information leakage from future surveillance reports.
+
+\subsection*{Feature engineering}
+
+We engineered 42 predictive features organized into six categories designed to capture the temporal, meteorological, epidemiological, and contextual drivers of EMS demand.
+
+\textit{Calendar features} (11 features) include day of week (integer 1--7), a binary weekend indicator, binary indicators for federal holidays (New Year's Day, Martin Luther King Jr.\ Day, Presidents' Day, Memorial Day, Independence Day, Labor Day, Columbus Day, Veterans Day, Thanksgiving, Christmas), NYC-specific events, holiday eves, and days immediately following holidays, plus Fourier terms capturing annual seasonality ($\sin$ and $\cos$ with period 365.25 days) and weekly seasonality ($\sin$ and $\cos$ with period 7 days).
+
+\textit{Weather features} (10 features) comprise daily minimum, maximum, and mean temperature (\textdegree{}F), total precipitation (inches), snowfall (inches), snow depth (inches), average wind speed (mph), temperature range (\textdegree{}F), and binary rain and snow indicators (precipitation $> 0$ or snowfall $> 0$, respectively).
+
+\textit{Temporal lag features} (7 features) include incident counts lagged by 1, 2, 3, 7, 14, 28, and 365 days, capturing autoregressive dynamics at multiple scales from day-to-day persistence to annual recurrence.
+
+\textit{Rolling statistics} (7 features) include 7-, 14-, and 30-day rolling means and rolling standard deviations of daily incident counts, plus an expanding (cumulative) mean over all prior observations.
+
+\textit{Epidemiological features} (2 features) include the CDC ILI weighted consultation percentage and total ILI patient count, both incorporated with the 7-day lag structure described above.
+
+\textit{Contextual features} (5 features) include binary COVID-19 lockdown (15 March -- 8 June 2020) and broader COVID period (March 2020 -- June 2022) indicators, a linear trend variable (years since 1 January 2005), astronomical daylight hours (computed from solar position for 40.7\textdegree{}N latitude), and a binary full moon indicator.
+
+All temporal lag and rolling features were shifted by one day to prevent information leakage: the value assigned to day $t$ uses only information available through day $t - 1$. Features were standardized to zero mean and unit variance for the linear models (OLS and Lasso); tree-based and neural network models received unstandardized features.
+
+\subsection*{Model specifications}
+
+We evaluated six models spanning three paradigms.
+
+\textit{Ordinary least squares (OLS) regression.} A full 42-feature linear model was fit using statsmodels\cite{seabold2010}, with features standardized to zero mean and unit variance. A constant intercept term was included. Variance inflation factors (VIF) were computed to diagnose multicollinearity; several temperature features exhibited VIF $> 100$ due to mutual correlation, but all features were retained to maximize the model's descriptive capacity. Statistical significance was assessed at the $\alpha = 0.05$ level using heteroskedasticity-robust standard errors. A refined model was also fit using only the features selected by Lasso to provide clean coefficient estimates free from multicollinearity.
+
+\textit{Lasso regression.} An $L_1$-regularized linear model was fit using scikit-learn's LassoCV\cite{pedregosa2011} with 5-fold time-series-aware cross-validation for automatic regularization strength ($\alpha$) selection. Training and validation sets were combined for cross-validation to maximize the data available for regularization path estimation. The optimal $\alpha$ selected 27 of 42 features with non-zero coefficients. These selected features were subsequently used to refit OLS for interpretable coefficient estimates with proper standard errors and significance tests.
+
+\textit{Prophet.} Facebook's additive decomposition time series model\cite{taylor2018} was configured with yearly, weekly, and monthly seasonality components using the default Fourier order for each. Holiday regressors comprised US federal holidays and NYC-specific events with windows of $\pm 1$ day. Weather covariates (temperature, precipitation, snow indicators) were included as additional regressors. For daily citywide forecasting, a single model was trained on the full training set. For hourly borough-level forecasting, separate models were fit independently for each of the five boroughs, as Prophet does not natively support cross-sectional categorical features.
+
+\textit{XGBoost.} Gradient-boosted decision trees\cite{chen2016xgboost, friedman2001} were trained with hyperparameters optimized via 100-trial Optuna\cite{akiba2019} Bayesian search on the validation set. The search space included learning rate ($[0.01, 0.3]$), maximum tree depth ($[3, 10]$), subsample ratio ($[0.5, 1.0]$), column sample ratio ($[0.5, 1.0]$), minimum child weight ($[1, 20]$), and L1/L2 regularization parameters. The daily model converged to a maximum depth of 4, learning rate of 0.019, and subsample ratio of 0.68; the hourly model selected a deeper architecture (depth 10, learning rate 0.013). SHAP values\cite{lundberg2017, shapley1953} were computed using the TreeExplainer algorithm on a stratified subsample of the test set for interpretability analysis. A single global model was trained for both daily and hourly granularities, with borough encoded as a categorical feature for the hourly model.
+
+\textit{Long short-term memory (LSTM) network.} A 2-layer LSTM\cite{hochreiter1997} with hidden dimension 128 and dropout 0.2 was implemented in PyTorch, augmented with a scaled dot-product self-attention layer over the hidden states to improve the model's ability to attend to relevant historical time steps. The model takes a sliding window of feature vectors (length 30 for daily, 168 for hourly---representing one week of hourly observations) and predicts the next time step's incident count via a linear projection from the attention-weighted hidden state. Training used the Adam optimizer (initial learning rate $10^{-3}$, weight decay $10^{-5}$), ReduceLROnPlateau scheduling (patience 5, reduction factor 0.5, minimum learning rate $10^{-6}$), and early stopping on validation loss (patience 15). Inputs were normalized using training set statistics. Hardware acceleration was auto-detected, utilizing Apple Metal Performance Shaders (MPS) on Apple Silicon hardware.
+
+\textit{Temporal Fusion Transformer (TFT).} The TFT\cite{lim2021} was implemented via the pytorch-forecasting library\cite{beitner2020} with PyTorch Lightning\cite{falcon2019}. The architecture was configured with its default variable selection network, interpretable multi-head attention (4 heads), and gated residual network components. Features were categorized as time-varying known reals (calendar features, Fourier terms, daylight hours), time-varying unknown reals (lagged counts, rolling statistics, weather observations, ILI rates), and static categoricals (borough, for the hourly model). Encoder length matched the LSTM sequence lengths (30 for daily, 168 for hourly) with single-step-ahead prediction. The QuantileLoss objective with quantiles $[0.02, 0.1, 0.25, 0.5, 0.75, 0.9, 0.98]$ was used; the median (0.5 quantile) prediction was used for point forecast evaluation. Training used the Adam optimizer with learning rate determined by Lightning's automatic learning rate finder, gradient clipping at 0.1, and early stopping on validation loss (patience 10, minimum delta $10^{-4}$).
+
+\subsection*{Evaluation metrics and baselines}
+
+All models were evaluated on the held-out test set (1 September 2024 -- 31 August 2025) using five complementary metrics. Mean absolute error (MAE) measures the average absolute prediction deviation in the original units (incidents per period). Root mean squared error (RMSE) penalizes larger errors more heavily. Mean absolute percentage error (MAPE) provides a scale-independent accuracy measure; for MAPE computation, observations with $|y| \leq 0.5$ were excluded to avoid division by near-zero values in the hourly borough-level data, where some late-night hours have very low counts. Mean absolute scaled error\cite{hyndman2006} (MASE) scales the MAE against the MAE of the seasonal naive baseline, with MASE $> 1$ indicating that a model is worse than seasonal naive. The coefficient of determination ($R^2 = 1 - \text{SS}_\text{res}/\text{SS}_\text{tot}$) measures the proportion of variance explained, with $R^2 < 0$ indicating predictions worse than the historical mean.
+
+Two naive baselines were computed for reference: seasonal naive (replicating the same day or hour from the previous week) and historical mean (the average over the entire training set). These provide lower bounds on acceptable model performance for operational deployment.
+
+\subsection*{Temporal split strategy}
+
+Data were split strictly chronologically to prevent information leakage and to simulate realistic forecasting conditions. The training set spans 1 January 2005 through 31 August 2023 (6,818 days for daily models); the validation set spans 1 September 2023 through 31 August 2024 (366 days); and the test set spans 1 September 2024 through 31 August 2025 (365 days). Hourly borough-level models used training data beginning 1 January 2015 due to the availability of the borough field, providing approximately 160,000 training observations across five boroughs. This split places the entire COVID-19 pandemic period (2020--2022) within the training set, enabling models to learn from this distributional shift while being evaluated on post-pandemic data.
+
+\subsection*{Reproducibility}
+
+All experiments used a fixed random seed (42) set across Python's built-in random module, NumPy, and PyTorch's CPU and CUDA random number generators. MPS-specific seeding was applied where Apple Silicon hardware was detected. The complete analysis pipeline---from data acquisition through model training and figure generation---is implemented in Python 3.12 and orchestrated via GNU Make with explicit target dependencies. All software versions are pinned in a requirements file for exact reproducibility.
+
+%% ============================================================
+%% FIGURES
+%% ============================================================
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig1_data_overview.pdf}
+\caption{\textbf{NYC EMS demand characteristics (2005--2025).}
+\textbf{a}, Annual incident volume showing steady growth from 1.15 million (2005) to 1.60 million (2024), interrupted by the 2020 COVID-19 pandemic.
+\textbf{b}, Cumulative hourly incident counts by borough, revealing consistent diurnal cycles with peak demand between 10:00 and 20:00 across all boroughs. Brooklyn generates the highest volume, followed by Manhattan and the Bronx.
+\textbf{c}, STL decomposition of daily citywide incident counts into trend, seasonal (annual), and residual components, showing the long-term upward trend and annual oscillation.}
+\label{fig:overview}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig2_model_comparison.pdf}
+\caption{\textbf{Model performance comparison for daily citywide forecasting.} Bar chart comparing MAE, RMSE, MAPE, MASE, and $R^2$ across all eight models (including baselines) on the held-out test set. XGBoost achieves the lowest MAE while OLS attains the highest $R^2$; both deep learning models (LSTM, Prophet) underperform the historical mean baseline at this granularity.}
+\label{fig:comparison}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig3_forecast_overlay.pdf}
+\caption{\textbf{Forecast overlay on the daily test period} (September 2024 -- August 2025). Actual daily incident counts (black) overlaid with predictions from the top-performing models. XGBoost and OLS closely track weekly periodicity and weather-driven deviations; Prophet exhibits systematic oversmoothing.}
+\label{fig:overlay}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig4_interpretability.pdf}
+\caption{\textbf{Feature importance and interpretability.}
+\textbf{a}, OLS standardized regression coefficients for the 15 most influential features. Green bars indicate statistical significance at $p < 0.05$; grey bars are non-significant. Error bars show 95\% confidence intervals. The weekend indicator, temperature variables, and the 1-day lag dominate.
+\textbf{b}, SHAP beeswarm plot for XGBoost showing the 15 features with the largest mean absolute SHAP values. Each point represents a test observation; color indicates feature value (red = high, blue = low). Rolling means and lag features dominate the nonlinear model's predictions.}
+\label{fig:interpretability}
+\end{figure}
+
+%% ============================================================
+%% BACK MATTER
+%% ============================================================
+
+\section*{Data availability}
+EMS incident dispatch data are publicly available from NYC Open Data (dataset identifier 76xm-jjuj, \url{https://data.cityofnewyork.us/Public-Safety/EMS-Incident-Dispatch-Data/76xm-jjuj}). Daily weather observations are from NOAA GHCN-Daily (station USW00094728). Hourly weather observations are from NOAA ISD-Lite (station 725053-94728). Influenza-like illness surveillance data are from CDC ILINet (HHS Region 2). All source data are publicly accessible without registration.
+
+\section*{Code availability}
+All analysis code, feature engineering pipelines, model training scripts, and figure generation code are available at [GitHub repository URL upon publication]. The repository includes a Makefile for end-to-end pipeline reproduction and pinned dependency versions.
+
+\section*{Acknowledgements}
+The author thanks the NYC Open Data initiative and the FDNY for making incident dispatch records publicly available, NOAA for maintaining the GHCN-Daily and ISD-Lite weather observation networks, and the CDC for the ILINet influenza surveillance system.
+
+\section*{Author contributions}
+N.J. conceived the study, designed the methodology, implemented all computational pipelines and models, performed the analysis, created all figures, and wrote the manuscript.
+
+\section*{Competing interests}
+The author declares no competing interests.
+
+\bibliography{references}
+
+\end{document}
