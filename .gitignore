@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+
+# Data files (large, download via pipeline)
+data/raw/
+data/interim/
+data/processed/
+data/sample/
+
+# Results (regenerable)
+results/
+
+# Jupyter
+.ipynb_checkpoints/
+notebooks/*.ipynb
+
+# Model artifacts
+*.pkl
+*.joblib
