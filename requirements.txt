@@ -4,16 +4,10 @@ pandas>=2.2
 pyarrow>=18.0
 
 # Modeling
-prophet>=1.1.6
 xgboost>=2.1
 scikit-learn>=1.6
 optuna>=4.0
 shap>=0.46
-
-# Deep learning
-torch>=2.2
-lightning>=2.2
-pytorch-forecasting>=1.0
 
 # Weather / holidays
 holidays>=0.63
@@ -21,6 +15,11 @@ holidays>=0.63
 # Visualization
 matplotlib>=3.9
 seaborn>=0.13
+
+# Geospatial & census
+geopandas>=1.0
+libpysal>=4.9
+esda>=2.5
 
 # Utilities
 requests>=2.32

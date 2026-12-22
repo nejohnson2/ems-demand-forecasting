@@ -3,7 +3,7 @@ Temporal Fusion Transformer for EMS incident forecasting.
 
 Uses pytorch-forecasting's TFT implementation with Lightning for training.
 Provides built-in variable importance via the Variable Selection Network.
-Supports daily-citywide and hourly-by-borough granularities.
+Supports daily-citywide and hourly-by-geo granularities.
 """
 import argparse
 import json
@@ -16,9 +16,8 @@ import torch
 
 from config.logging_config import setup_logging
 from config.settings import (
-    PROCESSED_DIR,
+    CITY,
     RANDOM_SEED,
-    RESULTS_DIR,
     TFT_BATCH_SIZE_DAILY,
     TFT_BATCH_SIZE_HOURLY,
     TFT_MAX_ENCODER_DAILY,
@@ -26,13 +25,11 @@ from config.settings import (
     TFT_MAX_EPOCHS_DAILY,
     TFT_MAX_EPOCHS_HOURLY,
     TFT_PATIENCE,
-    TRAIN_END,
-    VAL_END,
+    city_paths,
+    get_city_config,
 )
 
 logger = setup_logging("models.tft")
-
-MODEL_DIR = RESULTS_DIR / "models" / "tft"
 
 # Features known in the future (calendar, Fourier, daylight)
 KNOWN_REALS_DAILY = [
@@ -79,20 +76,25 @@ def _filter_existing_cols(df: pd.DataFrame, cols: list[str]) -> list[str]:
     return [c for c in cols if c in df.columns]
 
 
-def train_daily_tft() -> None:
+def train_daily_tft(city: str | None = None) -> None:
     """Train TFT on daily citywide data."""
     import lightning.pytorch as L
     from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
     from pytorch_forecasting import TemporalFusionTransformer, TimeSeriesDataSet
     from pytorch_forecasting.metrics import QuantileLoss
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    cfg = get_city_config(city)
+    model_dir = paths["results_dir"] / "models" / "tft"
+
+    model_dir.mkdir(parents=True, exist_ok=True)
     L.seed_everything(RANDOM_SEED)
     warnings.filterwarnings("ignore", ".*does not have many workers.*")
 
     logger.info("Training daily TFT model...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_daily_citywide.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_daily_citywide.parquet")
     pdf = df.to_pandas()
     pdf["date"] = pd.to_datetime(pdf["date"])
 
@@ -128,8 +130,8 @@ def train_daily_tft() -> None:
         pdf[c] = pdf[c].astype(str)
 
     # Split by date
-    train_end = pd.Timestamp(TRAIN_END)
-    val_end = pd.Timestamp(VAL_END)
+    train_end = pd.Timestamp(cfg["train_end"])
+    val_end = pd.Timestamp(cfg["val_end"])
 
     train_cutoff_idx = pdf[pdf["date"] <= train_end]["time_idx"].max()
     val_cutoff_idx = pdf[pdf["date"] <= val_end]["time_idx"].max()
@@ -191,7 +193,7 @@ def train_daily_tft() -> None:
 
     # Trainer
     checkpoint_cb = ModelCheckpoint(
-        dirpath=str(MODEL_DIR),
+        dirpath=str(model_dir),
         filename="daily_tft_best",
         monitor="val_loss",
         mode="min",
@@ -249,7 +251,7 @@ def train_daily_tft() -> None:
         "date": test_dates,
         "y_true": y_true[: len(test_dates)],
         "y_pred": y_pred[: len(test_dates)],
-    }).to_csv(MODEL_DIR / "daily_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "daily_test_predictions.csv", index=False)
 
     logger.info(f"Daily TFT test MAE: {np.mean(np.abs(y_true[:len(test_dates)] - y_pred[:len(test_dates)])):.2f}")
 
@@ -269,7 +271,7 @@ def train_daily_tft() -> None:
                         k: v.cpu().tolist() if isinstance(v, torch.Tensor) else v
                         for k, v in val.items()
                     }
-        with open(MODEL_DIR / "daily_variable_importance.json", "w") as f:
+        with open(model_dir / "daily_variable_importance.json", "w") as f:
             json.dump(var_importance, f, indent=2, default=str)
         logger.info("Variable importance saved.")
     except Exception as e:
@@ -286,28 +288,33 @@ def train_daily_tft() -> None:
             {"epoch": int(r["epoch"]), "train_loss": r.get("train_loss_epoch"), "val_loss": r.get("val_loss")}
             for _, r in curves.iterrows()
         ]
-        with open(MODEL_DIR / "daily_training_curves.json", "w") as f:
+        with open(model_dir / "daily_training_curves.json", "w") as f:
             json.dump(curves_list, f, indent=2)
     except Exception as e:
         logger.warning(f"Could not save training curves: {e}")
 
-    logger.info(f"Daily TFT saved to {MODEL_DIR}")
+    logger.info(f"Daily TFT saved to {model_dir}")
 
 
-def train_hourly_tft() -> None:
-    """Train TFT on hourly by-borough data."""
+def train_hourly_tft(city: str | None = None) -> None:
+    """Train TFT on hourly by-geo data."""
     import lightning.pytorch as L
     from lightning.pytorch.callbacks import EarlyStopping, ModelCheckpoint
     from pytorch_forecasting import TemporalFusionTransformer, TimeSeriesDataSet
     from pytorch_forecasting.metrics import QuantileLoss
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    cfg = get_city_config(city)
+    model_dir = paths["results_dir"] / "models" / "tft"
+
+    model_dir.mkdir(parents=True, exist_ok=True)
     L.seed_everything(RANDOM_SEED)
     warnings.filterwarnings("ignore", ".*does not have many workers.*")
 
     logger.info("Training hourly TFT model...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_hourly_borough.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_hourly_geo.parquet")
     pdf = df.to_pandas()
     pdf["hour"] = pd.to_datetime(pdf["hour"])
 
@@ -341,8 +348,8 @@ def train_hourly_tft() -> None:
     pdf["borough"] = pdf["borough"].astype(str)
 
     # Split by date
-    train_end = pd.Timestamp(TRAIN_END + " 23:59:59")
-    val_end = pd.Timestamp(VAL_END + " 23:59:59")
+    train_end = pd.Timestamp(cfg["train_end"] + " 23:59:59")
+    val_end = pd.Timestamp(cfg["val_end"] + " 23:59:59")
 
     train_mask = pdf["hour"] <= train_end
     val_mask = (pdf["hour"] > train_end) & (pdf["hour"] <= val_end)
@@ -406,7 +413,7 @@ def train_hourly_tft() -> None:
     logger.info(f"TFT parameters: {sum(p.numel() for p in tft.parameters()):,}")
 
     checkpoint_cb = ModelCheckpoint(
-        dirpath=str(MODEL_DIR),
+        dirpath=str(model_dir),
         filename="hourly_tft_best",
         monitor="val_loss",
         mode="min",
@@ -461,7 +468,7 @@ def train_hourly_tft() -> None:
         "borough": test_boroughs,
         "y_true": y_true[: len(test_hours)],
         "y_pred": y_pred[: len(test_hours)],
-    }).to_csv(MODEL_DIR / "hourly_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "hourly_test_predictions.csv", index=False)
 
     logger.info(f"Hourly TFT test MAE: {np.mean(np.abs(y_true[:len(test_hours)] - y_pred[:len(test_hours)])):.2f}")
 
@@ -476,7 +483,7 @@ def train_hourly_tft() -> None:
                 val = interpretation[key]
                 if isinstance(val, torch.Tensor):
                     var_importance[key] = val.cpu().tolist()
-        with open(MODEL_DIR / "hourly_variable_importance.json", "w") as f:
+        with open(model_dir / "hourly_variable_importance.json", "w") as f:
             json.dump(var_importance, f, indent=2, default=str)
         logger.info("Variable importance saved.")
     except Exception as e:
@@ -493,12 +500,12 @@ def train_hourly_tft() -> None:
             {"epoch": int(r["epoch"]), "train_loss": r.get("train_loss_epoch"), "val_loss": r.get("val_loss")}
             for _, r in curves.iterrows()
         ]
-        with open(MODEL_DIR / "hourly_training_curves.json", "w") as f:
+        with open(model_dir / "hourly_training_curves.json", "w") as f:
             json.dump(curves_list, f, indent=2)
     except Exception as e:
         logger.warning(f"Could not save training curves: {e}")
 
-    logger.info(f"Hourly TFT saved to {MODEL_DIR}")
+    logger.info(f"Hourly TFT saved to {model_dir}")
 
 
 if __name__ == "__main__":
@@ -508,9 +515,10 @@ if __name__ == "__main__":
         choices=["daily", "hourly"],
         required=True,
     )
+    parser.add_argument("--city", default=None, help="City key (default: $CITY or nyc)")
     args = parser.parse_args()
 
     if args.granularity == "daily":
-        train_daily_tft()
+        train_daily_tft(city=args.city)
     else:
-        train_hourly_tft()
+        train_hourly_tft(city=args.city)

@@ -2,29 +2,24 @@
 Download weekly influenza-like illness (ILI) data from the Delphi Epidata API.
 
 Source: CDC ILINet via CMU Delphi Epidata
-- Region: New York state
+- Regions: configurable per city (ny for NYC, ca for SF/LA)
 - Granularity: weekly (epiweek)
 - Key field: wili (weighted % ILI visits)
 - Coverage: ~2010–present
 """
+import argparse
 import datetime as dt
-import json
-from pathlib import Path
 
 import pandas as pd
 import requests
 from tqdm import tqdm
 
 from config.logging_config import setup_logging
-from config.settings import RAW_DIR
+from config.settings import CITY, CITY_CONFIGS, get_city_config, city_paths
 
 logger = setup_logging("acquisition.flu")
 
-FLU_DIR = RAW_DIR / "flu"
-OUTPUT_CSV = FLU_DIR / "ili_weekly_ny.csv"
-
 API_URL = "https://api.delphi.cmu.edu/epidata/fluview/"
-REGION = "ny"
 START_YEAR = 2010
 END_YEAR = 2025
 
@@ -33,23 +28,27 @@ def _epiweek_to_date(epiweek: int) -> dt.date:
     """Convert CDC epiweek (YYYYWW) to the Monday of that week."""
     year = epiweek // 100
     week = epiweek % 100
-    # ISO week: Jan 4 is always in week 1
     jan4 = dt.date(year, 1, 4)
-    # Monday of week 1
     week1_monday = jan4 - dt.timedelta(days=jan4.weekday())
     return week1_monday + dt.timedelta(weeks=week - 1)
 
 
-def download_flu() -> None:
+def download_flu(city: str | None = None) -> None:
     """Download ILI data year by year from the Delphi Epidata API."""
-    FLU_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    cfg = get_city_config(city)
+    paths = city_paths(city)
+    region = cfg["flu_region"]
+    output_csv = paths["flu_csv"]
 
-    if OUTPUT_CSV.exists():
-        logger.info(f"Flu data already exists: {OUTPUT_CSV}")
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_csv.exists():
+        logger.info(f"[{city}] Flu data already exists: {output_csv}")
         logger.info("Delete the file to re-download.")
         return
 
-    logger.info(f"Downloading ILI data for {REGION} ({START_YEAR}–{END_YEAR})...")
+    logger.info(f"[{city}] Downloading ILI data for region '{region}' ({START_YEAR}–{END_YEAR})...")
 
     all_records = []
 
@@ -60,7 +59,7 @@ def download_flu() -> None:
         resp = requests.get(
             API_URL,
             params={
-                "regions": REGION,
+                "regions": region,
                 "epiweeks": f"{epiweek_start}-{epiweek_end}",
             },
             timeout=30,
@@ -81,16 +80,22 @@ def download_flu() -> None:
                 })
 
     if not all_records:
-        logger.error("No flu data retrieved from API.")
+        logger.error(f"[{city}] No flu data retrieved from API for region '{region}'.")
         return
 
     df = pd.DataFrame(all_records)
-    df.to_csv(OUTPUT_CSV, index=False)
+    df.to_csv(output_csv, index=False)
 
-    logger.info(f"Flu data: {len(df)} weeks → {OUTPUT_CSV}")
+    logger.info(f"[{city}] Flu data: {len(df)} weeks → {output_csv}")
     logger.info(f"Date range: {df['week_start'].iloc[0]} — {df['week_start'].iloc[-1]}")
     logger.info(f"ILI % range: {df['ili_pct'].min():.2f} – {df['ili_pct'].max():.2f}")
 
 
 if __name__ == "__main__":
-    download_flu()
+    parser = argparse.ArgumentParser(description="Download flu data")
+    parser.add_argument(
+        "--city", default=CITY, choices=list(CITY_CONFIGS),
+        help="City to download data for",
+    )
+    args = parser.parse_args()
+    download_flu(args.city)

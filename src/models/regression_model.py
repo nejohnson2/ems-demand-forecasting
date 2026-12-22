@@ -11,18 +11,17 @@ import json
 import numpy as np
 import pandas as pd
 import polars as pl
-from sklearn.linear_model import LassoCV
+from sklearn.linear_model import Lasso, LassoCV
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 import statsmodels.api as sm
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 
 from config.logging_config import setup_logging
-from config.settings import BOROUGHS, PROCESSED_DIR, RANDOM_SEED, RESULTS_DIR
+from config.settings import CITY, RANDOM_SEED, city_paths, get_city_config
 from src.models.splits import split_daily, split_hourly
 
 logger = setup_logging("models.regression")
-
-MODEL_DIR = RESULTS_DIR / "models" / "regression"
 
 NON_FEATURE_COLS = {
     "date",
@@ -44,12 +43,15 @@ NON_FEATURE_COLS = {
 }
 
 
-def train_daily_regression() -> None:
+def train_daily_regression(city: str | None = None) -> None:
     """Train OLS + Lasso on daily citywide features."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "regression"
+    model_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Training daily citywide regression models...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_daily_citywide.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_daily_citywide.parquet")
     pdf = df.to_pandas()
 
     feature_cols = [
@@ -60,7 +62,7 @@ def train_daily_regression() -> None:
     target_col = "incident_count"
 
     # Split
-    splits = split_daily(pdf)
+    splits = split_daily(pdf, city=city)
     X_train = splits["train"][feature_cols].copy()
     y_train = splits["train"][target_col].copy()
     X_val = splits["val"][feature_cols].copy()
@@ -68,17 +70,19 @@ def train_daily_regression() -> None:
     X_test = splits["test"][feature_cols].copy()
     y_test = splits["test"][target_col].copy()
 
-    # Drop NaN rows
-    train_mask = y_train.notna() & X_train.notna().all(axis=1)
+    # Drop rows with NaN target, fill NaN features with training median
+    train_mask = y_train.notna()
     X_train = X_train[train_mask]
     y_train = y_train[train_mask]
+    train_medians = X_train.median()
+    X_train = X_train.fillna(train_medians)
 
-    val_mask = y_val.notna() & X_val.notna().all(axis=1)
-    X_val = X_val[val_mask]
+    val_mask = y_val.notna()
+    X_val = X_val[val_mask].fillna(train_medians)
     y_val = y_val[val_mask]
 
-    test_mask = y_test.notna() & X_test.notna().all(axis=1)
-    X_test_clean = X_test[test_mask]
+    test_mask = y_test.notna()
+    X_test_clean = X_test[test_mask].fillna(train_medians)
     y_test_clean = y_test[test_mask]
 
     logger.info(
@@ -109,7 +113,7 @@ def train_daily_regression() -> None:
     ols_model = sm.OLS(y_train, X_train_ols).fit()
 
     # Save full summary
-    with open(MODEL_DIR / "daily_ols_summary.txt", "w") as f:
+    with open(model_dir / "daily_ols_summary.txt", "w") as f:
         f.write(ols_model.summary().as_text())
     logger.info(f"OLS R²: {ols_model.rsquared:.4f}, Adj R²: {ols_model.rsquared_adj:.4f}")
 
@@ -126,7 +130,7 @@ def train_daily_regression() -> None:
     coef_df["significant"] = coef_df["p_value"] < 0.05
     coef_df = coef_df[coef_df["feature"] != "const"]  # Exclude intercept for feature analysis
     coef_df = coef_df.sort_values("p_value")
-    coef_df.to_csv(MODEL_DIR / "daily_coefficients.csv", index=False)
+    coef_df.to_csv(model_dir / "daily_coefficients.csv", index=False)
 
     n_sig = coef_df["significant"].sum()
     logger.info(f"OLS: {n_sig}/{len(coef_df)} features significant at p<0.05")
@@ -137,7 +141,7 @@ def train_daily_regression() -> None:
         np.abs(coef_df["coef"]).tolist()
     ))
     importance = dict(sorted(importance.items(), key=lambda x: x[1], reverse=True))
-    with open(MODEL_DIR / "daily_feature_importance.json", "w") as f:
+    with open(model_dir / "daily_feature_importance.json", "w") as f:
         json.dump(importance, f, indent=2)
 
     # VIF analysis
@@ -150,7 +154,7 @@ def train_daily_regression() -> None:
         except Exception:
             vif_data.append({"feature": col, "vif": float("inf")})
     vif_df = pd.DataFrame(vif_data).sort_values("vif", ascending=False)
-    vif_df.to_csv(MODEL_DIR / "daily_vif.csv", index=False)
+    vif_df.to_csv(model_dir / "daily_vif.csv", index=False)
 
     high_vif = vif_df[vif_df["vif"] > 10]
     logger.info(f"VIF: {len(high_vif)} features with VIF > 10 (multicollinearity)")
@@ -161,21 +165,25 @@ def train_daily_regression() -> None:
         "date": splits["test"][test_mask]["date"].values,
         "y_true": y_test_clean.values,
         "y_pred": ols_pred.values,
-    }).to_csv(MODEL_DIR / "daily_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "daily_test_predictions.csv", index=False)
 
     # ── Lasso Regression ─────────────────────────────────────────
     logger.info("Fitting Lasso with cross-validation...")
-    # Combine train + val for Lasso CV
+    # Tune alpha on training data only with temporal CV
+    tscv = TimeSeriesSplit(n_splits=5)
+    lasso = LassoCV(cv=tscv, random_state=RANDOM_SEED, max_iter=10000)
+    lasso.fit(X_train_scaled, y_train)
+
+    # Refit on train+val with fixed alpha for final predictions
     X_lasso = pd.concat([X_train_scaled, X_val_scaled])
     y_lasso = pd.concat([y_train, y_val])
+    lasso_final = Lasso(alpha=lasso.alpha_, max_iter=10000)
+    lasso_final.fit(X_lasso, y_lasso)
 
-    lasso = LassoCV(cv=5, random_state=RANDOM_SEED, max_iter=10000)
-    lasso.fit(X_lasso, y_lasso)
+    logger.info(f"Lasso best alpha (from temporal CV on train): {lasso.alpha_:.6f}")
 
-    logger.info(f"Lasso best alpha: {lasso.alpha_:.6f}")
-
-    # Selected features
-    lasso_coefs = pd.Series(lasso.coef_, index=feature_cols)
+    # Selected features (from final model trained on train+val)
+    lasso_coefs = pd.Series(lasso_final.coef_, index=feature_cols)
     selected = lasso_coefs[lasso_coefs != 0]
     eliminated = lasso_coefs[lasso_coefs == 0]
 
@@ -188,18 +196,18 @@ def train_daily_regression() -> None:
         "coef": selected.values,
         "abs_coef": np.abs(selected.values),
     }).sort_values("abs_coef", ascending=False)
-    lasso_coef_df.to_csv(MODEL_DIR / "daily_lasso_coefficients.csv", index=False)
+    lasso_coef_df.to_csv(model_dir / "daily_lasso_coefficients.csv", index=False)
 
-    with open(MODEL_DIR / "daily_lasso_selected_features.json", "w") as f:
+    with open(model_dir / "daily_lasso_selected_features.json", "w") as f:
         json.dump(list(selected.index), f, indent=2)
 
     # Lasso predictions
-    lasso_pred = lasso.predict(X_test_scaled)
+    lasso_pred = lasso_final.predict(X_test_scaled)
     pd.DataFrame({
         "date": splits["test"][test_mask]["date"].values,
         "y_true": y_test_clean.values,
         "y_pred": lasso_pred,
-    }).to_csv(MODEL_DIR / "daily_test_predictions_lasso.csv", index=False)
+    }).to_csv(model_dir / "daily_test_predictions_lasso.csv", index=False)
 
     # ── Refined OLS (Lasso-selected features only) ───────────────
     if len(selected) > 0:
@@ -212,7 +220,7 @@ def train_daily_regression() -> None:
 
         refined_model = sm.OLS(y_train, X_train_refined).fit()
 
-        with open(MODEL_DIR / "daily_ols_refined_summary.txt", "w") as f:
+        with open(model_dir / "daily_ols_refined_summary.txt", "w") as f:
             f.write(refined_model.summary().as_text())
 
         logger.info(
@@ -232,17 +240,20 @@ def train_daily_regression() -> None:
         })
         refined_coef_df["significant"] = refined_coef_df["p_value"] < 0.05
         refined_coef_df = refined_coef_df[refined_coef_df["feature"] != "const"]
-        refined_coef_df.to_csv(MODEL_DIR / "daily_refined_coefficients.csv", index=False)
+        refined_coef_df.to_csv(model_dir / "daily_refined_coefficients.csv", index=False)
 
-    logger.info(f"Daily regression models saved to {MODEL_DIR}")
+    logger.info(f"Daily regression models saved to {model_dir}")
 
 
-def train_hourly_regression() -> None:
+def train_hourly_regression(city: str | None = None) -> None:
     """Train OLS + Lasso on hourly by-borough features (global model)."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "regression"
+    model_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Training hourly by-borough regression models...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_hourly_borough.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_hourly_geo.parquet")
     pdf = df.to_pandas()
 
     # One-hot encode borough (drop first for reference category)
@@ -259,7 +270,7 @@ def train_hourly_regression() -> None:
     logger.info(f"Features: {len(feature_cols)} columns (incl. borough dummies)")
 
     # Split
-    splits = split_hourly(pdf)
+    splits = split_hourly(pdf, city=city)
     X_train = splits["train"][feature_cols].copy()
     y_train = splits["train"][target_col].copy()
     X_val = splits["val"][feature_cols].copy()
@@ -267,17 +278,19 @@ def train_hourly_regression() -> None:
     X_test = splits["test"][feature_cols].copy()
     y_test = splits["test"][target_col].copy()
 
-    # Drop NaN rows
-    train_mask = y_train.notna() & X_train.notna().all(axis=1)
+    # Drop rows with NaN target, fill NaN features with training median
+    train_mask = y_train.notna()
     X_train = X_train[train_mask]
     y_train = y_train[train_mask]
+    train_medians = X_train.median()
+    X_train = X_train.fillna(train_medians)
 
-    val_mask = y_val.notna() & X_val.notna().all(axis=1)
-    X_val = X_val[val_mask]
+    val_mask = y_val.notna()
+    X_val = X_val[val_mask].fillna(train_medians)
     y_val = y_val[val_mask]
 
-    test_mask = y_test.notna() & X_test.notna().all(axis=1)
-    X_test_clean = X_test[test_mask]
+    test_mask = y_test.notna()
+    X_test_clean = X_test[test_mask].fillna(train_medians)
     y_test_clean = y_test[test_mask]
 
     logger.info(
@@ -303,7 +316,7 @@ def train_hourly_regression() -> None:
 
     ols_model = sm.OLS(y_train, X_train_ols).fit()
 
-    with open(MODEL_DIR / "hourly_ols_summary.txt", "w") as f:
+    with open(model_dir / "hourly_ols_summary.txt", "w") as f:
         f.write(ols_model.summary().as_text())
     logger.info(f"Hourly OLS R²: {ols_model.rsquared:.4f}, Adj R²: {ols_model.rsquared_adj:.4f}")
 
@@ -320,7 +333,7 @@ def train_hourly_regression() -> None:
     coef_df["significant"] = coef_df["p_value"] < 0.05
     coef_df = coef_df[coef_df["feature"] != "const"]
     coef_df = coef_df.sort_values("p_value")
-    coef_df.to_csv(MODEL_DIR / "hourly_coefficients.csv", index=False)
+    coef_df.to_csv(model_dir / "hourly_coefficients.csv", index=False)
 
     # Predictions
     ols_pred = ols_model.predict(X_test_ols)
@@ -329,30 +342,36 @@ def train_hourly_regression() -> None:
         "borough": splits["test"][test_mask]["borough"].values,
         "y_true": y_test_clean.values,
         "y_pred": ols_pred.values,
-    }).to_csv(MODEL_DIR / "hourly_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "hourly_test_predictions.csv", index=False)
 
     # ── Lasso ────────────────────────────────────────────────────
     logger.info("Fitting hourly Lasso with CV...")
+    # Tune alpha on training data only with temporal CV
+    tscv = TimeSeriesSplit(n_splits=5)
+    lasso = LassoCV(cv=tscv, random_state=RANDOM_SEED, max_iter=10000)
+    lasso.fit(X_train_scaled, y_train)
+    logger.info(f"Hourly Lasso best alpha (from temporal CV on train): {lasso.alpha_:.6f}")
+
+    # Refit on train+val with fixed alpha for final predictions
     X_lasso_scaled = pd.DataFrame(
         scaler.transform(pd.concat([X_train, X_val])[feature_cols]),
         columns=feature_cols,
     )
     y_lasso = pd.concat([y_train, y_val]).values
+    lasso_final = Lasso(alpha=lasso.alpha_, max_iter=10000)
+    lasso_final.fit(X_lasso_scaled, y_lasso)
 
-    lasso = LassoCV(cv=5, random_state=RANDOM_SEED, max_iter=10000)
-    lasso.fit(X_lasso_scaled, y_lasso)
-
-    selected = pd.Series(lasso.coef_, index=feature_cols)
+    selected = pd.Series(lasso_final.coef_, index=feature_cols)
     selected = selected[selected != 0]
     logger.info(f"Hourly Lasso: {len(selected)}/{len(feature_cols)} features selected")
 
-    lasso_pred = lasso.predict(X_test_scaled)
+    lasso_pred = lasso_final.predict(X_test_scaled)
     pd.DataFrame({
         "hour": splits["test"][test_mask]["hour"].values,
         "borough": splits["test"][test_mask]["borough"].values,
         "y_true": y_test_clean.values,
         "y_pred": lasso_pred,
-    }).to_csv(MODEL_DIR / "hourly_test_predictions_lasso.csv", index=False)
+    }).to_csv(model_dir / "hourly_test_predictions_lasso.csv", index=False)
 
     # Save Lasso selected features
     lasso_coef_df = pd.DataFrame({
@@ -360,12 +379,12 @@ def train_hourly_regression() -> None:
         "coef": selected.values,
         "abs_coef": np.abs(selected.values),
     }).sort_values("abs_coef", ascending=False)
-    lasso_coef_df.to_csv(MODEL_DIR / "hourly_lasso_coefficients.csv", index=False)
+    lasso_coef_df.to_csv(model_dir / "hourly_lasso_coefficients.csv", index=False)
 
-    with open(MODEL_DIR / "hourly_lasso_selected_features.json", "w") as f:
+    with open(model_dir / "hourly_lasso_selected_features.json", "w") as f:
         json.dump(list(selected.index), f, indent=2)
 
-    logger.info(f"Hourly regression models saved to {MODEL_DIR}")
+    logger.info(f"Hourly regression models saved to {model_dir}")
 
 
 if __name__ == "__main__":
@@ -375,9 +394,15 @@ if __name__ == "__main__":
         choices=["daily", "hourly"],
         required=True,
     )
+    parser.add_argument(
+        "--city",
+        type=str,
+        default=None,
+        help="City key (default: from CITY env var or settings)",
+    )
     args = parser.parse_args()
 
     if args.granularity == "daily":
-        train_daily_regression()
+        train_daily_regression(city=args.city)
     else:
-        train_hourly_regression()
+        train_hourly_regression(city=args.city)

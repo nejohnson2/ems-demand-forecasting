@@ -3,48 +3,44 @@ Feature engineering for forecasting models.
 
 Builds feature matrices by merging calendar, weather, lag, rolling,
 and regime features onto the time series. Outputs are model-ready
-Parquet files.
+Parquet files. Supports multi-city operation via city config.
 """
+import argparse
 import datetime as dt
 import math
 
 import polars as pl
 
 from config.logging_config import setup_logging
-from config.settings import (
-    COVID_LOCKDOWN_END,
-    COVID_LOCKDOWN_START,
-    COVID_PERIOD_END,
-    COVID_PERIOD_START,
-    DATA_START,
-    INTERIM_DIR,
-    PROCESSED_DIR,
-    RAW_DIR,
-)
+from config.settings import CITY, CITY_CONFIGS, get_city_config, city_paths
 
 logger = setup_logging("processing.features")
 
 
-def build_daily_features() -> None:
+def build_daily_features(city: str | None = None) -> None:
     """Build feature matrix for daily citywide forecasting."""
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = PROCESSED_DIR / "features_daily_citywide.parquet"
+    city = city or CITY
+    cfg = get_city_config(city)
+    paths = city_paths(city)
+    processed_dir = paths["processed_dir"]
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    output_path = processed_dir / "features_daily_citywide.parquet"
 
-    logger.info("Building daily citywide features...")
-    ts = pl.read_parquet(PROCESSED_DIR / "ts_daily_citywide.parquet")
+    logger.info(f"[{city}] Building daily citywide features...")
+    ts = pl.read_parquet(processed_dir / "ts_daily_citywide.parquet")
 
     # Calendar features
     ts = _add_calendar_features_daily(ts, date_col="date")
 
     # Holiday features
-    ts = _add_holiday_features(ts, date_col="date")
+    ts = _add_holiday_features(ts, date_col="date", city=city)
 
     # Weather features (daily)
-    weather_path = INTERIM_DIR / "weather_daily.parquet"
+    weather_path = paths["weather_daily_parquet"]
     if weather_path.exists():
         ts = _merge_daily_weather(ts, weather_path)
     else:
-        logger.warning("Daily weather data not found, skipping weather features")
+        logger.warning(f"[{city}] Daily weather data not found, skipping weather features")
 
     # Lag features (shifted to prevent leakage)
     ts = _add_lag_features_daily(ts, target_col="incident_count")
@@ -53,62 +49,70 @@ def build_daily_features() -> None:
     ts = _add_rolling_features_daily(ts, target_col="incident_count")
 
     # Flu ILI features
-    ts = _add_flu_features_daily(ts, date_col="date")
+    ts = _add_flu_features_daily(ts, date_col="date", city=city)
 
     # Lunar features
     ts = _add_lunar_features(ts, date_col="date")
 
     # Daylight features
-    ts = _add_daylight_features(ts, date_col="date")
+    ts = _add_daylight_features(ts, date_col="date", city=city)
 
     # COVID regime flags
-    ts = _add_covid_flags(ts, date_col="date")
+    ts = _add_covid_flags(ts, date_col="date", city=city)
 
     # Trend feature
+    data_start = cfg["data_start"]
     ts = ts.with_columns(
         (
-            (pl.col("date") - dt.date.fromisoformat(DATA_START)).dt.total_days()
+            (pl.col("date") - dt.date.fromisoformat(data_start)).dt.total_days()
             / 365.25
         ).alias("years_since_start")
     )
 
     ts.write_parquet(output_path)
-    logger.info(f"Daily features: {ts.height:,} rows, {ts.width} cols → {output_path}")
+    logger.info(f"[{city}] Daily features: {ts.height:,} rows, {ts.width} cols → {output_path}")
     logger.info(f"Columns: {ts.columns}")
 
 
-def build_hourly_features() -> None:
-    """Build feature matrix for hourly by-borough forecasting."""
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = PROCESSED_DIR / "features_hourly_borough.parquet"
+def build_hourly_features(city: str | None = None) -> None:
+    """Build feature matrix for hourly by-geography forecasting."""
+    city = city or CITY
+    cfg = get_city_config(city)
+    paths = city_paths(city)
+    processed_dir = paths["processed_dir"]
+    processed_dir.mkdir(parents=True, exist_ok=True)
+    output_path = processed_dir / "features_hourly_geo.parquet"
 
-    logger.info("Building hourly by-borough features...")
-    ts = pl.read_parquet(PROCESSED_DIR / "ts_hourly_borough.parquet")
+    geo_col = cfg["geography_col"]
+    region_col = cfg.get("geography_region_col")
+
+    logger.info(f"[{city}] Building hourly by-{geo_col} features...")
+    ts = pl.read_parquet(processed_dir / "ts_hourly_geo.parquet")
 
     # Calendar features (including hour)
     ts = _add_calendar_features_hourly(ts, datetime_col="hour")
 
     # Holiday features
     ts = ts.with_columns(pl.col("hour").dt.date().alias("_date"))
-    ts = _add_holiday_features(ts, date_col="_date")
+    ts = _add_holiday_features(ts, date_col="_date", city=city)
     ts = ts.drop("_date")
 
     # Weather features (hourly)
-    weather_path = INTERIM_DIR / "weather_hourly.parquet"
+    weather_path = paths["weather_hourly_parquet"]
     if weather_path.exists():
         ts = _merge_hourly_weather(ts, weather_path)
     else:
-        logger.warning("Hourly weather data not found, skipping weather features")
+        logger.warning(f"[{city}] Hourly weather data not found, skipping weather features")
 
-    # Lag features for hourly
-    ts = _add_lag_features_hourly(ts, target_col="incident_count")
+    # Lag features for hourly (per geography)
+    ts = _add_lag_features_hourly(ts, target_col="incident_count", geo_col=geo_col)
 
-    # Rolling features for hourly
-    ts = _add_rolling_features_hourly(ts, target_col="incident_count")
+    # Rolling features for hourly (per geography)
+    ts = _add_rolling_features_hourly(ts, target_col="incident_count", geo_col=geo_col)
 
     # Flu ILI features
     ts = ts.with_columns(pl.col("hour").dt.date().alias("_date_flu"))
-    ts = _add_flu_features_daily(ts, date_col="_date_flu")
+    ts = _add_flu_features_daily(ts, date_col="_date_flu", city=city)
     ts = ts.drop("_date_flu")
 
     # Lunar features
@@ -118,22 +122,27 @@ def build_hourly_features() -> None:
 
     # Daylight features (with is_daylight for each hour)
     ts = ts.with_columns(pl.col("hour").dt.date().alias("_date_sun"))
-    ts = _add_daylight_features(ts, date_col="_date_sun")
+    ts = _add_daylight_features(ts, date_col="_date_sun", city=city)
     ts = ts.drop("_date_sun")
-    # Per-hour daylight flag: is the current hour between sunrise and sunset?
-    ts = _add_is_daylight_hourly(ts, datetime_col="hour")
+    ts = _add_is_daylight_hourly(ts, datetime_col="hour", city=city)
 
     # COVID flags
     ts = ts.with_columns(pl.col("hour").dt.date().alias("_date"))
-    ts = _add_covid_flags(ts, date_col="_date")
+    ts = _add_covid_flags(ts, date_col="_date", city=city)
     ts = ts.drop("_date")
 
-    # Borough encoding (for global model)
-    ts = ts.with_columns(pl.col("borough").cast(pl.Categorical).alias("borough_cat"))
+    # Geography encoding (for global model)
+    ts = ts.with_columns(
+        pl.col(geo_col).cast(pl.Categorical).alias("geo_cat")
+    )
+    if region_col and region_col in ts.columns:
+        ts = ts.with_columns(
+            pl.col(region_col).cast(pl.Categorical).alias("region_cat")
+        )
 
     ts.write_parquet(output_path)
     logger.info(
-        f"Hourly features: {ts.height:,} rows, {ts.width} cols → {output_path}"
+        f"[{city}] Hourly features: {ts.height:,} rows, {ts.width} cols → {output_path}"
     )
 
 
@@ -227,11 +236,14 @@ def _add_calendar_features_hourly(
 # ── Holiday Features ──────────────────────────────────────────────
 
 
-def _add_holiday_features(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
+def _add_holiday_features(
+    df: pl.DataFrame, date_col: str, city: str | None = None
+) -> pl.DataFrame:
     """Merge holiday indicators."""
-    holidays_path = RAW_DIR / "holidays" / "holidays.csv"
+    paths = city_paths(city)
+    holidays_path = paths["holidays_csv"]
     if not holidays_path.exists():
-        logger.warning("Holiday data not found, skipping holiday features")
+        logger.warning(f"[{city}] Holiday data not found, skipping holiday features")
         return df.with_columns(
             pl.lit(False).alias("is_holiday"),
             pl.lit(False).alias("is_federal_holiday"),
@@ -240,21 +252,25 @@ def _add_holiday_features(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
     holidays_df = pl.read_csv(holidays_path, try_parse_dates=True)
 
     # One row per date: is there any holiday on this date?
-    holiday_dates = (
-        holidays_df.group_by("date")
-        .agg(
-            pl.lit(True).alias("is_holiday"),
-            pl.col("is_federal").any().alias("is_federal_holiday"),
-            pl.col("is_nyc_specific").any().alias("is_nyc_event"),
-        )
-    )
+    agg_exprs = [
+        pl.lit(True).alias("is_holiday"),
+        pl.col("is_federal").any().alias("is_federal_holiday"),
+    ]
+    # Handle both old (is_nyc_specific) and new (is_city_event) column names
+    if "is_city_event" in holidays_df.columns:
+        agg_exprs.append(pl.col("is_city_event").any().alias("is_city_event"))
+    elif "is_nyc_specific" in holidays_df.columns:
+        agg_exprs.append(pl.col("is_nyc_specific").any().alias("is_city_event"))
+
+    holiday_dates = holidays_df.group_by("date").agg(agg_exprs)
 
     df = df.join(holiday_dates, left_on=date_col, right_on="date", how="left")
     df = df.with_columns(
         pl.col("is_holiday").fill_null(False),
         pl.col("is_federal_holiday").fill_null(False),
-        pl.col("is_nyc_event").fill_null(False),
     )
+    if "is_city_event" in df.columns:
+        df = df.with_columns(pl.col("is_city_event").fill_null(False))
 
     # Day before / after holiday
     df = df.with_columns(
@@ -275,9 +291,8 @@ def _merge_daily_weather(df: pl.DataFrame, weather_path) -> pl.DataFrame:
 
 
 def _merge_hourly_weather(df: pl.DataFrame, weather_path) -> pl.DataFrame:
-    """Merge hourly weather data (same weather for all boroughs)."""
+    """Merge hourly weather data (same weather for all geo units)."""
     weather = pl.read_parquet(weather_path).rename({"datetime": "hour"})
-    # Cast weather hour to match ts hour type
     weather = weather.with_columns(pl.col("hour").dt.truncate("1h"))
     return df.join(weather, on="hour", how="left")
 
@@ -295,14 +310,16 @@ def _add_lag_features_daily(df: pl.DataFrame, target_col: str) -> pl.DataFrame:
     return df
 
 
-def _add_lag_features_hourly(df: pl.DataFrame, target_col: str) -> pl.DataFrame:
-    """Add lag features for hourly data, per borough."""
+def _add_lag_features_hourly(
+    df: pl.DataFrame, target_col: str, geo_col: str = "borough"
+) -> pl.DataFrame:
+    """Add lag features for hourly data, per geography."""
     lags = [1, 24, 48, 168]  # 1h, 1d, 2d, 1w
     for lag in lags:
         df = df.with_columns(
             pl.col(target_col)
             .shift(lag)
-            .over("borough")
+            .over(geo_col)
             .alias(f"lag_{lag}")
         )
     return df
@@ -330,8 +347,10 @@ def _add_rolling_features_daily(df: pl.DataFrame, target_col: str) -> pl.DataFra
     return df
 
 
-def _add_rolling_features_hourly(df: pl.DataFrame, target_col: str) -> pl.DataFrame:
-    """Add rolling statistics for hourly data, per borough."""
+def _add_rolling_features_hourly(
+    df: pl.DataFrame, target_col: str, geo_col: str = "borough"
+) -> pl.DataFrame:
+    """Add rolling statistics for hourly data, per geography."""
     windows = [24, 168]  # 1 day, 1 week in hours
     shifted = pl.col(target_col).shift(1)
 
@@ -339,11 +358,11 @@ def _add_rolling_features_hourly(df: pl.DataFrame, target_col: str) -> pl.DataFr
         df = df.with_columns(
             shifted
             .rolling_mean(window_size=w)
-            .over("borough")
+            .over(geo_col)
             .alias(f"rolling_mean_{w}h"),
             shifted
             .rolling_std(window_size=w)
-            .over("borough")
+            .over(geo_col)
             .alias(f"rolling_std_{w}h"),
         )
 
@@ -353,31 +372,31 @@ def _add_rolling_features_hourly(df: pl.DataFrame, target_col: str) -> pl.DataFr
 # ── Flu ILI Features ─────────────────────────────────────────
 
 
-def _add_flu_features_daily(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
+def _add_flu_features_daily(
+    df: pl.DataFrame, date_col: str, city: str | None = None
+) -> pl.DataFrame:
     """Merge weekly ILI rate from CDC ILINet, forward-filled to daily, lagged by 1 week."""
-    flu_path = RAW_DIR / "flu" / "ili_weekly_ny.csv"
+    paths = city_paths(city)
+    flu_path = paths["flu_csv"]
     if not flu_path.exists():
-        logger.warning("Flu ILI data not found, skipping flu features")
+        logger.warning(f"[{city}] Flu ILI data not found, skipping flu features")
         return df
 
     flu = pl.read_csv(flu_path, try_parse_dates=True)
 
     # Build a daily series from weekly data by forward-filling
-    # week_start is the Monday of each epiweek
     flu = flu.select(
         pl.col("week_start").alias("date"),
         pl.col("ili_pct"),
         pl.col("num_ili"),
     ).sort("date")
 
-    # Create daily date range covering the flu data
     date_min = flu["date"].min()
     date_max = flu["date"].max()
     daily_dates = pl.DataFrame({
         "date": pl.date_range(date_min, date_max, "1d", eager=True)
     })
 
-    # Join and forward-fill
     flu_daily = daily_dates.join(flu, on="date", how="left").with_columns(
         pl.col("ili_pct").forward_fill(),
         pl.col("num_ili").forward_fill(),
@@ -391,16 +410,15 @@ def _add_flu_features_daily(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
 
     df = df.join(flu_daily, left_on=date_col, right_on="date", how="left")
     n_matched = df.filter(pl.col("ili_pct_lag7").is_not_null()).height
-    logger.info(f"Flu features merged: {n_matched:,}/{df.height:,} rows matched")
+    logger.info(f"[{city}] Flu features merged: {n_matched:,}/{df.height:,} rows matched")
 
     return df
 
 
 # ── Lunar Features ────────────────────────────────────────────────
 
-# Known new moon reference: 2000-01-06 18:14 UTC
 _NEW_MOON_REF = dt.datetime(2000, 1, 6, 18, 14)
-_SYNODIC_MONTH = 29.530588853  # days (new moon to new moon)
+_SYNODIC_MONTH = 29.530588853
 
 
 def _moon_phase_age(d: dt.date) -> float:
@@ -411,19 +429,15 @@ def _moon_phase_age(d: dt.date) -> float:
 
 def _add_lunar_features(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
     """Add full moon binary indicator (±1 day of exact full moon)."""
-    half_cycle = _SYNODIC_MONTH / 2.0  # ~14.765 days = full moon phase age
+    half_cycle = _SYNODIC_MONTH / 2.0
 
-    # Compute moon age for each date using map
     dates = df[date_col].to_list()
     is_full_moon = []
     for d in dates:
         age = _moon_phase_age(d)
-        # Full moon at age ~14.76 days; flag if within ±1 day
         is_full_moon.append(abs(age - half_cycle) <= 1.0)
 
-    df = df.with_columns(
-        pl.Series("is_full_moon", is_full_moon),
-    )
+    df = df.with_columns(pl.Series("is_full_moon", is_full_moon))
 
     n_full = sum(is_full_moon)
     logger.info(
@@ -435,41 +449,29 @@ def _add_lunar_features(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
 
 # ── Daylight Features ─────────────────────────────────────────────
 
-# NYC Central Park coordinates
-_NYC_LAT = 40.7128
-_NYC_LON = -74.0060
-
 
 def _solar_declination(day_of_year: int) -> float:
     """Solar declination angle in radians for a given day of the year."""
     return math.radians(23.44) * math.sin(math.radians(360 / 365.0 * (day_of_year - 81)))
 
 
-def _sunrise_sunset_hour(d: dt.date) -> tuple[float, float]:
-    """Return (sunrise_hour_utc, sunset_hour_utc) for NYC on a given date.
-
-    Uses the sunrise equation with atmospheric refraction correction (-0.833°).
-    Returns hours in UTC. NYC is UTC-5 (EST) / UTC-4 (EDT).
-    """
+def _sunrise_sunset_hour(d: dt.date, lat: float, lon: float) -> tuple[float, float]:
+    """Return (sunrise_hour_utc, sunset_hour_utc) for a given location and date."""
     doy = d.timetuple().tm_yday
     declination = _solar_declination(doy)
-    lat_rad = math.radians(_NYC_LAT)
+    lat_rad = math.radians(lat)
 
-    # Hour angle at sunrise/sunset (with refraction correction of -0.833°)
     cos_hour_angle = (
         math.sin(math.radians(-0.833)) - math.sin(lat_rad) * math.sin(declination)
     ) / (math.cos(lat_rad) * math.cos(declination))
 
-    # Clamp for polar edge cases (shouldn't happen at NYC latitude)
     cos_hour_angle = max(-1.0, min(1.0, cos_hour_angle))
     hour_angle = math.degrees(math.acos(cos_hour_angle))
 
-    # Equation of time correction (minutes) for more accurate solar noon
     b = math.radians(360 / 365.0 * (doy - 81))
     eot = 9.87 * math.sin(2 * b) - 7.53 * math.cos(b) - 1.5 * math.sin(b)
 
-    # Solar noon in UTC hours (longitude correction + equation of time)
-    solar_noon_utc = 12.0 - (_NYC_LON / 15.0) - (eot / 60.0)
+    solar_noon_utc = 12.0 - (lon / 15.0) - (eot / 60.0)
 
     sunrise_utc = solar_noon_utc - hour_angle / 15.0
     sunset_utc = solar_noon_utc + hour_angle / 15.0
@@ -477,53 +479,73 @@ def _sunrise_sunset_hour(d: dt.date) -> tuple[float, float]:
     return sunrise_utc, sunset_utc
 
 
-def _daylight_hours(d: dt.date) -> float:
-    """Compute hours of daylight for NYC on a given date."""
-    sunrise, sunset = _sunrise_sunset_hour(d)
+def _daylight_hours(d: dt.date, lat: float, lon: float) -> float:
+    """Compute hours of daylight for a given location on a given date."""
+    sunrise, sunset = _sunrise_sunset_hour(d, lat, lon)
     return sunset - sunrise
 
 
-def _add_daylight_features(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
+def _add_daylight_features(
+    df: pl.DataFrame, date_col: str, city: str | None = None
+) -> pl.DataFrame:
     """Add daylight_hours (continuous) for each date."""
+    cfg = get_city_config(city)
+    lat, lon = cfg["lat"], cfg["lon"]
+
     dates = df[date_col].to_list()
-    hours = [_daylight_hours(d) for d in dates]
+    hours = [_daylight_hours(d, lat, lon) for d in dates]
 
     df = df.with_columns(pl.Series("daylight_hours", hours))
 
     min_h, max_h = min(hours), max(hours)
     logger.info(
-        f"Daylight features: range {min_h:.2f}–{max_h:.2f} hours "
-        f"(shortest to longest day)"
+        f"[{city}] Daylight features: range {min_h:.2f}–{max_h:.2f} hours"
     )
     return df
 
 
-def _add_is_daylight_hourly(df: pl.DataFrame, datetime_col: str) -> pl.DataFrame:
+def _get_utc_offset(d: dt.date, timezone: str) -> int:
+    """Get UTC offset in hours for a date in the given timezone.
+
+    Uses simplified US DST rules (2nd Sunday March to 1st Sunday November).
+    """
+    month = d.month
+    if timezone == "America/New_York":
+        standard_offset, dst_offset = -5, -4
+    elif timezone == "America/Los_Angeles":
+        standard_offset, dst_offset = -8, -7
+    else:
+        return -5  # fallback
+
+    if 3 < month < 11:
+        return dst_offset
+    elif month == 3:
+        second_sun = 14 - dt.date(d.year, 3, 1).weekday()
+        return dst_offset if d.day >= second_sun else standard_offset
+    elif month == 11:
+        first_sun = 7 - dt.date(d.year, 11, 1).weekday()
+        return standard_offset if d.day >= first_sun else dst_offset
+    else:
+        return standard_offset
+
+
+def _add_is_daylight_hourly(
+    df: pl.DataFrame, datetime_col: str, city: str | None = None
+) -> pl.DataFrame:
     """Add is_daylight binary: is the hour between sunrise and sunset (local time)?"""
+    cfg = get_city_config(city)
+    lat, lon = cfg["lat"], cfg["lon"]
+    tz = cfg["timezone"]
+
     dates = df[datetime_col].to_list()
 
     is_daylight = []
-    # Cache sunrise/sunset per date to avoid recomputation
     cache: dict[dt.date, tuple[float, float]] = {}
     for timestamp in dates:
         d = timestamp.date() if hasattr(timestamp, "date") else timestamp
         if d not in cache:
-            sr_utc, ss_utc = _sunrise_sunset_hour(d)
-            # Convert UTC → NYC local time (approximate: EST=-5, EDT=-4)
-            # Use simple DST rule: second Sunday in March to first Sunday in November
-            month = d.month
-            if 3 < month < 11:
-                offset = -4  # EDT
-            elif month == 3:
-                # Second Sunday of March
-                second_sun = 14 - dt.date(d.year, 3, 1).weekday()
-                offset = -4 if d.day >= second_sun else -5
-            elif month == 11:
-                # First Sunday of November
-                first_sun = 7 - dt.date(d.year, 11, 1).weekday()
-                offset = -5 if d.day >= first_sun else -4
-            else:
-                offset = -5  # EST
+            sr_utc, ss_utc = _sunrise_sunset_hour(d, lat, lon)
+            offset = _get_utc_offset(d, tz)
             cache[d] = (sr_utc + offset, ss_utc + offset)
 
         sr_local, ss_local = cache[d]
@@ -533,7 +555,7 @@ def _add_is_daylight_hourly(df: pl.DataFrame, datetime_col: str) -> pl.DataFrame
     df = df.with_columns(pl.Series("is_daylight", is_daylight))
     n_light = sum(is_daylight)
     logger.info(
-        f"Hourly daylight flag: {n_light:,}/{len(is_daylight):,} hours in daylight "
+        f"[{city}] Hourly daylight flag: {n_light:,}/{len(is_daylight):,} hours in daylight "
         f"({n_light / max(len(is_daylight), 1) * 100:.1f}%)"
     )
     return df
@@ -542,12 +564,15 @@ def _add_is_daylight_hourly(df: pl.DataFrame, datetime_col: str) -> pl.DataFrame
 # ── COVID Flags ───────────────────────────────────────────────────
 
 
-def _add_covid_flags(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
+def _add_covid_flags(
+    df: pl.DataFrame, date_col: str, city: str | None = None
+) -> pl.DataFrame:
     """Add COVID period binary indicators."""
-    lockdown_start = dt.date.fromisoformat(COVID_LOCKDOWN_START)
-    lockdown_end = dt.date.fromisoformat(COVID_LOCKDOWN_END)
-    period_start = dt.date.fromisoformat(COVID_PERIOD_START)
-    period_end = dt.date.fromisoformat(COVID_PERIOD_END)
+    cfg = get_city_config(city)
+    lockdown_start = dt.date.fromisoformat(cfg["covid_lockdown"][0])
+    lockdown_end = dt.date.fromisoformat(cfg["covid_lockdown"][1])
+    period_start = dt.date.fromisoformat(cfg["covid_period"][0])
+    period_end = dt.date.fromisoformat(cfg["covid_period"][1])
 
     return df.with_columns(
         (
@@ -560,5 +585,11 @@ def _add_covid_flags(df: pl.DataFrame, date_col: str) -> pl.DataFrame:
 
 
 if __name__ == "__main__":
-    build_daily_features()
-    build_hourly_features()
+    parser = argparse.ArgumentParser(description="Build features")
+    parser.add_argument(
+        "--city", default=CITY, choices=list(CITY_CONFIGS),
+        help="City to build features for",
+    )
+    args = parser.parse_args()
+    build_daily_features(args.city)
+    build_hourly_features(args.city)

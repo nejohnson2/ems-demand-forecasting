@@ -19,6 +19,7 @@ from tqdm import tqdm
 
 from config.logging_config import setup_logging
 from config.settings import (
+    CITY,
     LSTM_BATCH_SIZE_DAILY,
     LSTM_BATCH_SIZE_HOURLY,
     LSTM_DROPOUT,
@@ -30,15 +31,12 @@ from config.settings import (
     LSTM_PATIENCE,
     LSTM_SEQ_LEN_DAILY,
     LSTM_SEQ_LEN_HOURLY,
-    PROCESSED_DIR,
     RANDOM_SEED,
-    RESULTS_DIR,
+    city_paths,
 )
 from src.models.splits import split_daily, split_hourly
 
 logger = setup_logging("models.lstm")
-
-MODEL_DIR = RESULTS_DIR / "models" / "lstm"
 
 NON_FEATURE_COLS = {
     "date",
@@ -139,14 +137,17 @@ def _create_sequences(
     return np.array(Xs), np.array(ys)
 
 
-def train_daily_lstm() -> None:
+def train_daily_lstm(city: str | None = None) -> None:
     """Train LSTM on daily citywide features."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "lstm"
+    model_dir.mkdir(parents=True, exist_ok=True)
     _seed_everything(RANDOM_SEED)
     device = _get_device()
-    logger.info(f"Training daily LSTM on {device}...")
+    logger.info(f"Training daily LSTM on {device} for city={city}...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_daily_citywide.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_daily_citywide.parquet")
     pdf = df.to_pandas()
 
     feature_cols = [
@@ -157,15 +158,18 @@ def train_daily_lstm() -> None:
     target_col = "incident_count"
 
     # Split
-    splits = split_daily(pdf)
+    splits = split_daily(pdf, city=city)
     train_df = splits["train"].copy()
     val_df = splits["val"].copy()
     test_df = splits["test"].copy()
 
-    # Drop rows with NaN in features or target
+    # Drop rows with NaN target, fill NaN features with training median
+    train_mask = train_df[target_col].notna()
+    train_df = train_df[train_mask].copy()
+    train_medians = train_df[feature_cols].median()
     for split_df in [train_df, val_df, test_df]:
-        mask = split_df[target_col].notna() & split_df[feature_cols].notna().all(axis=1)
-        split_df.drop(split_df[~mask].index, inplace=True)
+        split_df.drop(split_df[~split_df[target_col].notna()].index, inplace=True)
+        split_df[feature_cols] = split_df[feature_cols].fillna(train_medians)
 
     logger.info(
         f"Samples — Train: {len(train_df):,} | Val: {len(val_df):,} | Test: {len(test_df):,}"
@@ -282,7 +286,7 @@ def train_daily_lstm() -> None:
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), MODEL_DIR / "daily_model.pt")
+            torch.save(model.state_dict(), model_dir / "daily_model.pt")
         else:
             patience_counter += 1
 
@@ -296,11 +300,11 @@ def train_daily_lstm() -> None:
             )
 
     # Save training curves
-    with open(MODEL_DIR / "daily_training_curves.json", "w") as f:
+    with open(model_dir / "daily_training_curves.json", "w") as f:
         json.dump(training_curves, f, indent=2)
 
     # Load best model and predict on test set
-    model.load_state_dict(torch.load(MODEL_DIR / "daily_model.pt", weights_only=True))
+    model.load_state_dict(torch.load(model_dir / "daily_model.pt", weights_only=True))
     model.eval()
 
     X_test_tensor = torch.FloatTensor(X_test_seq).to(device)
@@ -318,7 +322,7 @@ def train_daily_lstm() -> None:
         "date": test_dates,
         "y_true": y_test_actual,
         "y_pred": test_pred,
-    }).to_csv(MODEL_DIR / "daily_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "daily_test_predictions.csv", index=False)
 
     # Save config
     config = {
@@ -332,21 +336,24 @@ def train_daily_lstm() -> None:
         "best_val_loss": round(best_val_loss, 6),
         "device": str(device),
     }
-    with open(MODEL_DIR / "daily_config.json", "w") as f:
+    with open(model_dir / "daily_config.json", "w") as f:
         json.dump(config, f, indent=2)
 
-    logger.info(f"Daily LSTM saved to {MODEL_DIR}")
+    logger.info(f"Daily LSTM saved to {model_dir}")
     logger.info(f"Best val loss: {best_val_loss:.6f} at epoch {config['best_epoch']}")
 
 
-def train_hourly_lstm() -> None:
+def train_hourly_lstm(city: str | None = None) -> None:
     """Train global LSTM on hourly by-borough features."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "lstm"
+    model_dir.mkdir(parents=True, exist_ok=True)
     _seed_everything(RANDOM_SEED)
     device = _get_device()
-    logger.info(f"Training hourly LSTM on {device}...")
+    logger.info(f"Training hourly LSTM on {device} for city={city}...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_hourly_borough.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_hourly_geo.parquet")
     pdf = df.to_pandas()
 
     # One-hot encode borough
@@ -363,7 +370,7 @@ def train_hourly_lstm() -> None:
     logger.info(f"Features: {len(feature_cols)} columns")
 
     # Split
-    splits = split_hourly(pdf)
+    splits = split_hourly(pdf, city=city)
 
     # Process per-borough sequences then combine
     all_train_X, all_train_y = [], []
@@ -510,7 +517,7 @@ def train_hourly_lstm() -> None:
         if val_loss < best_val_loss:
             best_val_loss = val_loss
             patience_counter = 0
-            torch.save(model.state_dict(), MODEL_DIR / "hourly_model.pt")
+            torch.save(model.state_dict(), model_dir / "hourly_model.pt")
         else:
             patience_counter += 1
 
@@ -523,11 +530,11 @@ def train_hourly_lstm() -> None:
                 f"Epoch {epoch + 1}: train_loss={train_loss:.6f}, val_loss={val_loss:.6f}"
             )
 
-    with open(MODEL_DIR / "hourly_training_curves.json", "w") as f:
+    with open(model_dir / "hourly_training_curves.json", "w") as f:
         json.dump(training_curves, f, indent=2)
 
     # Predict on test
-    model.load_state_dict(torch.load(MODEL_DIR / "hourly_model.pt", weights_only=True))
+    model.load_state_dict(torch.load(model_dir / "hourly_model.pt", weights_only=True))
     model.eval()
 
     X_test_tensor = torch.FloatTensor(X_test_all).to(device)
@@ -548,7 +555,7 @@ def train_hourly_lstm() -> None:
         "borough": meta_df["borough"].values,
         "y_true": y_test_actual,
         "y_pred": test_pred,
-    }).to_csv(MODEL_DIR / "hourly_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "hourly_test_predictions.csv", index=False)
 
     config = {
         "hidden_size": LSTM_HIDDEN_SIZE,
@@ -561,10 +568,10 @@ def train_hourly_lstm() -> None:
         "best_val_loss": round(best_val_loss, 6),
         "device": str(device),
     }
-    with open(MODEL_DIR / "hourly_config.json", "w") as f:
+    with open(model_dir / "hourly_config.json", "w") as f:
         json.dump(config, f, indent=2)
 
-    logger.info(f"Hourly LSTM saved to {MODEL_DIR}")
+    logger.info(f"Hourly LSTM saved to {model_dir}")
     logger.info(f"Best val loss: {best_val_loss:.6f} at epoch {config['best_epoch']}")
 
 
@@ -575,9 +582,15 @@ if __name__ == "__main__":
         choices=["daily", "hourly"],
         required=True,
     )
+    parser.add_argument(
+        "--city",
+        type=str,
+        default=None,
+        help="City key (default: CITY from settings / env)",
+    )
     args = parser.parse_args()
 
     if args.granularity == "daily":
-        train_daily_lstm()
+        train_daily_lstm(city=args.city)
     else:
-        train_hourly_lstm()
+        train_hourly_lstm(city=args.city)

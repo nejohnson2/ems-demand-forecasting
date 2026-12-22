@@ -1,19 +1,16 @@
 """
-Clean raw EMS CSV and convert to Parquet.
+Clean raw NYC EMS CSV and convert to Parquet.
 
 Uses Polars lazy evaluation to handle 28.7M rows efficiently.
 Performs type casting, null handling, borough validation, and
 data quality logging.
 """
+import argparse
+
 import polars as pl
 
 from config.logging_config import setup_logging
-from config.settings import (
-    BOROUGHS,
-    EMS_CLEANED_PARQUET,
-    EMS_RAW_CSV,
-    INTERIM_DIR,
-)
+from config.settings import CITY, city_paths
 
 logger = setup_logging("processing.clean_ems")
 
@@ -44,22 +41,35 @@ KEEP_COLUMNS = [
     "TRANSFER_INDICATOR",
 ]
 
+# NYC severity codes 1-3 are life-threatening emergencies
+LIFE_THREATENING_SEVERITIES = {"1", "2", "3"}
 
-def clean_ems_data() -> None:
+
+def clean_ems_data(city: str = "nyc") -> None:
     """Clean raw EMS CSV and write to Parquet."""
-    INTERIM_DIR.mkdir(parents=True, exist_ok=True)
+    if city != "nyc":
+        logger.error(
+            f"clean_ems.py is for NYC only. Use clean_sf.py or clean_la.py for '{city}'."
+        )
+        return
 
-    if not EMS_RAW_CSV.exists():
-        logger.error(f"Raw EMS CSV not found: {EMS_RAW_CSV}")
+    paths = city_paths(city)
+    raw_csv = paths["ems_raw_csv"]
+    cleaned_parquet = paths["ems_cleaned_parquet"]
+
+    cleaned_parquet.parent.mkdir(parents=True, exist_ok=True)
+
+    if not raw_csv.exists():
+        logger.error(f"Raw EMS CSV not found: {raw_csv}")
         logger.error("Run `make download-ems` first.")
         return
 
-    logger.info(f"Reading raw CSV: {EMS_RAW_CSV}")
+    logger.info(f"Reading raw CSV: {raw_csv}")
     logger.info("Using Polars lazy evaluation for memory-efficient processing...")
 
     # Scan CSV lazily — does not load into memory
     lf = pl.scan_csv(
-        EMS_RAW_CSV,
+        raw_csv,
         try_parse_dates=False,  # We'll parse dates manually for control
         infer_schema_length=10000,
         low_memory=True,
@@ -148,6 +158,12 @@ def clean_ems_data() -> None:
             (pl.col("STANDBY_INDICATOR") == "Y").alias("is_standby"),
             (pl.col("TRANSFER_INDICATOR") == "Y").alias("is_transfer"),
         )
+        # Add is_life_threatening based on severity codes 1-3
+        .with_columns(
+            pl.col("initial_severity_level_code")
+            .is_in(LIFE_THREATENING_SEVERITIES)
+            .alias("is_life_threatening"),
+        )
         # Select final columns (clean names)
         .select([
             "cad_incident_id",
@@ -164,6 +180,7 @@ def clean_ems_data() -> None:
             "incident_travel_seconds",
             "valid_dispatch_time",
             "valid_incident_time",
+            "is_life_threatening",
             "borough",
             "dispatch_area",
             "zipcode",
@@ -188,9 +205,9 @@ def clean_ems_data() -> None:
     _log_quality_metrics(df)
 
     # Write to Parquet
-    df.write_parquet(EMS_CLEANED_PARQUET)
-    parquet_size_mb = EMS_CLEANED_PARQUET.stat().st_size / (1024**2)
-    logger.info(f"Written to {EMS_CLEANED_PARQUET} ({parquet_size_mb:.0f} MB)")
+    df.write_parquet(cleaned_parquet)
+    parquet_size_mb = cleaned_parquet.stat().st_size / (1024**2)
+    logger.info(f"Written to {cleaned_parquet} ({parquet_size_mb:.0f} MB)")
 
 
 def _log_quality_metrics(df: pl.DataFrame) -> None:
@@ -214,7 +231,7 @@ def _log_quality_metrics(df: pl.DataFrame) -> None:
     # Borough distribution
     borough_counts = (
         df.group_by("borough")
-        .agg(pl.count().alias("count"))
+        .agg(pl.len().alias("count"))
         .sort("count", descending=True)
     )
     logger.info("Borough distribution:")
@@ -222,11 +239,17 @@ def _log_quality_metrics(df: pl.DataFrame) -> None:
         pct = row["count"] / df.height * 100
         logger.info(f"  {row['borough']}: {row['count']:,} ({pct:.1f}%)")
 
+    # Life-threatening distribution
+    lt_count = df.filter(pl.col("is_life_threatening")).height
+    logger.info(
+        f"Life-threatening incidents: {lt_count:,} ({lt_count / df.height * 100:.1f}%)"
+    )
+
     # Year distribution
     year_counts = (
         df.with_columns(pl.col("incident_datetime").dt.year().alias("year"))
         .group_by("year")
-        .agg(pl.count().alias("count"))
+        .agg(pl.len().alias("count"))
         .sort("year")
     )
     logger.info("Rows per year:")
@@ -235,4 +258,7 @@ def _log_quality_metrics(df: pl.DataFrame) -> None:
 
 
 if __name__ == "__main__":
-    clean_ems_data()
+    parser = argparse.ArgumentParser(description="Clean NYC EMS data")
+    parser.add_argument("--city", default=CITY, choices=["nyc"])
+    args = parser.parse_args()
+    clean_ems_data(args.city)

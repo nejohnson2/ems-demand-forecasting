@@ -1,21 +1,19 @@
 """
-Parse and clean NOAA weather data into Parquet files.
+Parse and clean NOAA weather data into Parquet files for any configured city.
 
 1. ISD-Lite (hourly): fixed-width format → weather_hourly.parquet
 2. GHCN-Daily: CSV → weather_daily.parquet
 """
+import argparse
 import datetime as dt
 from pathlib import Path
 
 import polars as pl
 
 from config.logging_config import setup_logging
-from config.settings import GHCN_STATION, ISD_STATION, INTERIM_DIR, RAW_DIR
+from config.settings import CITY, CITY_CONFIGS, get_city_config, city_paths
 
 logger = setup_logging("processing.clean_weather")
-
-ISD_LITE_DIR = RAW_DIR / "weather" / "isd_lite"
-GHCN_DIR = RAW_DIR / "weather" / "ghcn_daily"
 
 # ISD-Lite fixed-width column specs: (start, width, name, scale_factor)
 ISD_LITE_COLUMNS = [
@@ -34,25 +32,34 @@ ISD_LITE_COLUMNS = [
 ]
 
 
-def clean_isd_lite() -> None:
+def clean_isd_lite(city: str | None = None) -> None:
     """Parse ISD-Lite fixed-width files into hourly Parquet."""
-    INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = INTERIM_DIR / "weather_hourly.parquet"
+    city = city or CITY
+    cfg = get_city_config(city)
+    paths = city_paths(city)
+    isd_station = cfg["isd_station"]
+    data_start_year = int(cfg["data_start"][:4])
+    data_end = cfg["data_end"]
 
-    txt_files = sorted(ISD_LITE_DIR.glob(f"{ISD_STATION}-*.txt"))
+    interim_dir = paths["interim_dir"]
+    interim_dir.mkdir(parents=True, exist_ok=True)
+    output_path = paths["weather_hourly_parquet"]
+
+    isd_dir = paths["raw_dir"] / "weather" / "isd_lite"
+    txt_files = sorted(isd_dir.glob(f"{isd_station}-*.txt"))
     if not txt_files:
-        logger.error(f"No ISD-Lite files found in {ISD_LITE_DIR}")
-        logger.error("Run `make download-weather` first.")
+        logger.error(f"[{city}] No ISD-Lite files found in {isd_dir}")
+        logger.error("Run download-weather first.")
         return
 
-    logger.info(f"Parsing {len(txt_files)} ISD-Lite files...")
+    logger.info(f"[{city}] Parsing {len(txt_files)} ISD-Lite files...")
     all_rows = []
 
     for txt_file in txt_files:
         rows = _parse_isd_lite_file(txt_file)
         all_rows.extend(rows)
 
-    logger.info(f"Total hourly records parsed: {len(all_rows):,}")
+    logger.info(f"[{city}] Total hourly records parsed: {len(all_rows):,}")
 
     df = pl.DataFrame(all_rows)
 
@@ -68,16 +75,10 @@ def clean_isd_lite() -> None:
 
     # Replace -9999 sentinel values with null, then scale
     weather_cols = [
-        "air_temp",
-        "dew_point",
-        "sea_level_pressure",
-        "wind_direction",
-        "wind_speed",
-        "sky_condition",
-        "precip_1h",
-        "precip_6h",
+        "air_temp", "dew_point", "sea_level_pressure", "wind_direction",
+        "wind_speed", "sky_condition", "precip_1h", "precip_6h",
     ]
-    for col_info in ISD_LITE_COLUMNS[4:]:  # Skip date/time columns
+    for col_info in ISD_LITE_COLUMNS[4:]:
         col_name = col_info[2]
         scale = col_info[3]
         df = df.with_columns(
@@ -96,17 +97,15 @@ def clean_isd_lite() -> None:
 
     # Filter to our date range
     df = df.filter(
-        (pl.col("datetime") >= dt.datetime(2005, 1, 1))
-        & (pl.col("datetime") <= dt.datetime(2025, 8, 31, 23, 59, 59))
+        (pl.col("datetime") >= dt.datetime(data_start_year, 1, 1))
+        & (pl.col("datetime") <= dt.datetime.fromisoformat(data_end + "T23:59:59"))
     )
 
-    # Reorder columns
     df = df.select(["datetime"] + weather_cols)
 
     df.write_parquet(output_path)
-    logger.info(f"Hourly weather: {df.height:,} rows → {output_path}")
+    logger.info(f"[{city}] Hourly weather: {df.height:,} rows → {output_path}")
 
-    # Log null summary
     for col in weather_cols:
         null_pct = df[col].null_count() / df.height * 100
         if null_pct > 0:
@@ -129,32 +128,34 @@ def _parse_isd_lite_file(filepath: Path) -> list[dict]:
     return rows
 
 
-def clean_ghcn_daily() -> None:
+def clean_ghcn_daily(city: str | None = None) -> None:
     """Parse GHCN-Daily CSV into daily weather Parquet."""
-    INTERIM_DIR.mkdir(parents=True, exist_ok=True)
-    output_path = INTERIM_DIR / "weather_daily.parquet"
+    city = city or CITY
+    cfg = get_city_config(city)
+    paths = city_paths(city)
+    ghcn_station = cfg["ghcn_station"]
+    data_start_year = int(cfg["data_start"][:4])
+    data_end = cfg["data_end"]
 
-    csv_path = GHCN_DIR / f"{GHCN_STATION}.csv"
+    interim_dir = paths["interim_dir"]
+    interim_dir.mkdir(parents=True, exist_ok=True)
+    output_path = paths["weather_daily_parquet"]
+
+    ghcn_dir = paths["raw_dir"] / "weather" / "ghcn_daily"
+    csv_path = ghcn_dir / f"{ghcn_station}.csv"
     if not csv_path.exists():
-        logger.error(f"GHCN-Daily CSV not found: {csv_path}")
-        logger.error("Run `make download-weather` first.")
+        logger.error(f"[{city}] GHCN-Daily CSV not found: {csv_path}")
+        logger.error("Run download-weather first.")
         return
 
-    logger.info(f"Parsing GHCN-Daily: {csv_path}")
+    logger.info(f"[{city}] Parsing GHCN-Daily: {csv_path}")
 
-    # GHCN-Daily CSV format: STATION,DATE,ELEMENT,DATA_VALUE,M_FLAG,...
     df = pl.read_csv(
         csv_path,
         has_header=False,
         new_columns=[
-            "station",
-            "date",
-            "element",
-            "value",
-            "m_flag",
-            "q_flag",
-            "s_flag",
-            "obs_time",
+            "station", "date", "element", "value",
+            "m_flag", "q_flag", "s_flag", "obs_time",
         ],
         schema_overrides={
             "date": pl.Utf8,
@@ -162,21 +163,18 @@ def clean_ghcn_daily() -> None:
         },
     )
 
-    # Parse date
     df = df.with_columns(
         pl.col("date").str.to_date("%Y%m%d").alias("date")
     )
 
-    # Filter to date range and elements of interest
     elements = ["TMAX", "TMIN", "TAVG", "PRCP", "SNOW", "SNWD", "AWND"]
     df = df.filter(
-        (pl.col("date") >= dt.date(2005, 1, 1))
-        & (pl.col("date") <= dt.date(2025, 8, 31))
+        (pl.col("date") >= dt.date(data_start_year, 1, 1))
+        & (pl.col("date") <= dt.date.fromisoformat(data_end))
         & pl.col("element").is_in(elements)
-        & pl.col("q_flag").is_null()  # Exclude quality-flagged data
+        & pl.col("q_flag").is_null()
     )
 
-    # Pivot from long to wide format
     df_wide = df.pivot(
         on="element",
         index="date",
@@ -184,15 +182,9 @@ def clean_ghcn_daily() -> None:
         aggregate_function="first",
     ).sort("date")
 
-    # Scale values (GHCN stores in tenths)
     scale_map = {
-        "TMAX": 10.0,  # → °C
-        "TMIN": 10.0,
-        "TAVG": 10.0,
-        "PRCP": 10.0,  # → mm
-        "SNOW": 1.0,  # already in mm
-        "SNWD": 1.0,  # already in mm
-        "AWND": 10.0,  # → m/s
+        "TMAX": 10.0, "TMIN": 10.0, "TAVG": 10.0,
+        "PRCP": 10.0, "SNOW": 1.0, "SNWD": 1.0, "AWND": 10.0,
     }
 
     for col_name, scale in scale_map.items():
@@ -201,7 +193,6 @@ def clean_ghcn_daily() -> None:
                 (pl.col(col_name) / scale).alias(col_name.lower())
             ).drop(col_name)
 
-    # Rename columns to lowercase
     rename_map = {
         col: col.lower()
         for col in df_wide.columns
@@ -210,9 +201,7 @@ def clean_ghcn_daily() -> None:
     if rename_map:
         df_wide = df_wide.rename(rename_map)
 
-    # Derived features
     if "tmax" in df_wide.columns and "tmin" in df_wide.columns:
-        # Fill tavg from (tmax+tmin)/2 where missing
         if "tavg" in df_wide.columns:
             df_wide = df_wide.with_columns(
                 pl.col("tavg")
@@ -238,10 +227,16 @@ def clean_ghcn_daily() -> None:
         )
 
     df_wide.write_parquet(output_path)
-    logger.info(f"Daily weather: {df_wide.height:,} rows → {output_path}")
+    logger.info(f"[{city}] Daily weather: {df_wide.height:,} rows → {output_path}")
     logger.info(f"Columns: {df_wide.columns}")
 
 
 if __name__ == "__main__":
-    clean_isd_lite()
-    clean_ghcn_daily()
+    parser = argparse.ArgumentParser(description="Clean weather data")
+    parser.add_argument(
+        "--city", default=CITY, choices=list(CITY_CONFIGS),
+        help="City to clean weather data for",
+    )
+    args = parser.parse_args()
+    clean_isd_lite(args.city)
+    clean_ghcn_daily(args.city)

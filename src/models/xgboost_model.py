@@ -1,11 +1,13 @@
 """
 XGBoost forecasting for EMS incidents.
 
-Supports daily-citywide and hourly-by-borough. Includes Optuna
+Supports daily-citywide and hourly-by-geography. Includes Optuna
 hyperparameter tuning, feature importance, and SHAP analysis.
+Multi-city aware via city_paths().
 """
 import argparse
 import json
+from pathlib import Path
 
 import numpy as np
 import optuna
@@ -15,19 +17,18 @@ import xgboost as xgb
 
 from config.logging_config import setup_logging
 from config.settings import (
+    CITY,
     OPTUNA_N_TRIALS,
-    PROCESSED_DIR,
     RANDOM_SEED,
-    RESULTS_DIR,
     XGBOOST_EARLY_STOPPING_ROUNDS,
     XGBOOST_NUM_BOOST_ROUND,
     XGBOOST_PARAMS,
+    city_paths,
+    get_city_config,
 )
 from src.models.splits import split_daily, split_hourly
 
 logger = setup_logging("models.xgboost")
-
-MODEL_DIR = RESULTS_DIR / "models" / "xgboost"
 
 # Columns to exclude from features
 NON_FEATURE_COLS = {
@@ -50,12 +51,15 @@ NON_FEATURE_COLS = {
 }
 
 
-def train_daily_xgboost() -> None:
+def train_daily_xgboost(city: str | None = None) -> None:
     """Train XGBoost on daily citywide features."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Training daily citywide XGBoost model...")
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "xgboost"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(f"Training daily citywide XGBoost model for {city}...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_daily_citywide.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_daily_citywide.parquet")
     pdf = df.to_pandas()
 
     # Define feature columns
@@ -69,7 +73,7 @@ def train_daily_xgboost() -> None:
     target_col = "incident_count"
 
     # Split
-    splits = split_daily(pdf)
+    splits = split_daily(pdf, city=city)
     X_train = splits["train"][feature_cols]
     y_train = splits["train"][target_col]
     X_val = splits["val"][feature_cols]
@@ -77,14 +81,18 @@ def train_daily_xgboost() -> None:
     X_test = splits["test"][feature_cols]
     y_test = splits["test"][target_col]
 
-    # Drop rows with NaN target (from lag features at start)
-    train_mask = y_train.notna() & X_train.notna().all(axis=1)
+    # Drop rows with NaN target only (XGBoost handles NaN features natively)
+    train_mask = y_train.notna()
     X_train = X_train[train_mask]
     y_train = y_train[train_mask]
 
-    val_mask = y_val.notna() & X_val.notna().all(axis=1)
+    val_mask = y_val.notna()
     X_val = X_val[val_mask]
     y_val = y_val[val_mask]
+
+    test_mask = y_test.notna()
+    X_test = X_test[test_mask]
+    y_test = y_test[test_mask]
 
     logger.info(
         f"Training samples: {len(X_train):,} | "
@@ -116,29 +124,29 @@ def train_daily_xgboost() -> None:
     val_pred = model.predict(dval)
 
     # Save predictions
-    test_dates = splits["test"]["date"]
+    test_dates = splits["test"][test_mask]["date"]
     pd.DataFrame({
         "date": test_dates.values,
         "y_true": y_test.values,
         "y_pred": test_pred,
-    }).to_csv(MODEL_DIR / "daily_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "daily_test_predictions.csv", index=False)
 
     val_dates = splits["val"][val_mask]["date"]
     pd.DataFrame({
         "date": val_dates.values,
         "y_true": y_val.values,
         "y_pred": val_pred,
-    }).to_csv(MODEL_DIR / "daily_val_predictions.csv", index=False)
+    }).to_csv(model_dir / "daily_val_predictions.csv", index=False)
 
     # Save model
-    model.save_model(str(MODEL_DIR / "daily_model.json"))
+    model.save_model(str(model_dir / "daily_model.json"))
 
     # Feature importance
     importance = model.get_score(importance_type="gain")
     sorted_importance = dict(
         sorted(importance.items(), key=lambda x: x[1], reverse=True)
     )
-    with open(MODEL_DIR / "daily_feature_importance.json", "w") as f:
+    with open(model_dir / "daily_feature_importance.json", "w") as f:
         json.dump(sorted_importance, f, indent=2)
 
     logger.info(f"Top 10 features by gain:")
@@ -146,47 +154,56 @@ def train_daily_xgboost() -> None:
         logger.info(f"  {feat}: {score:.2f}")
 
     # SHAP analysis
-    _compute_shap(model, X_test, feature_cols, prefix="daily")
+    _compute_shap(model, X_test, feature_cols, prefix="daily", model_dir=model_dir)
 
     # Save best params
-    with open(MODEL_DIR / "daily_best_params.json", "w") as f:
+    with open(model_dir / "daily_best_params.json", "w") as f:
         json.dump(best_params, f, indent=2)
 
-    logger.info(f"Daily XGBoost model saved to {MODEL_DIR}")
+    logger.info(f"Daily XGBoost model saved to {model_dir}")
 
 
-def train_hourly_xgboost() -> None:
-    """Train global XGBoost on hourly by-borough features."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Training hourly by-borough XGBoost model (global)...")
+def train_hourly_xgboost(city: str | None = None) -> None:
+    """Train global XGBoost on hourly by-geography features."""
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "xgboost"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    logger.info(f"Training hourly XGBoost model (global) for {city}...")
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_hourly_borough.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_hourly_geo.parquet")
 
-    # Encode borough as integer for XGBoost
-    borough_map = {b: i for i, b in enumerate(df["borough"].unique().sort().to_list())}
+    # Encode geography (borough/station_area/district) as integer for XGBoost
+    geo_col = "borough"
+    if geo_col not in df.columns:
+        # Fallback: find the geography column from the data
+        for candidate in ["borough", "station_area", "first_in_district"]:
+            if candidate in df.columns:
+                geo_col = candidate
+                break
+
+    geo_map = {b: i for i, b in enumerate(df[geo_col].unique().sort().to_list())}
     df = df.with_columns(
-        pl.col("borough").replace_strict(borough_map).cast(pl.Int32).alias("borough_id")
+        pl.col(geo_col).replace_strict(geo_map).cast(pl.Int32).alias("geo_id")
     )
 
     pdf = df.to_pandas()
 
-    # Feature columns (include borough_id, exclude raw borough string)
-    exclude = NON_FEATURE_COLS | {"borough_id"}  # borough_id is actually a feature
+    # Feature columns (include geo_id, exclude raw geography string)
     feature_cols = [
         c
         for c in pdf.columns
-        if c not in NON_FEATURE_COLS
+        if c not in (NON_FEATURE_COLS | {geo_col, "geo_id"})
         and pdf[c].dtype in ["float64", "int64", "bool", "int32", "float32"]
     ]
-    if "borough_id" not in feature_cols:
-        feature_cols.append("borough_id")
+    feature_cols.append("geo_id")
 
     target_col = "incident_count"
 
     logger.info(f"Features: {len(feature_cols)} columns")
 
     # Split
-    splits = split_hourly(pdf)
+    splits = split_hourly(pdf, city=city)
     X_train = splits["train"][feature_cols]
     y_train = splits["train"][target_col]
     X_val = splits["val"][feature_cols]
@@ -202,6 +219,10 @@ def train_hourly_xgboost() -> None:
     val_mask = y_val.notna() & X_val.notna().all(axis=1)
     X_val = X_val[val_mask]
     y_val = y_val[val_mask]
+
+    test_mask = y_test.notna() & X_test.notna().all(axis=1)
+    X_test = X_test[test_mask]
+    y_test = y_test[test_mask]
 
     logger.info(
         f"Training samples: {len(X_train):,} | "
@@ -232,30 +253,30 @@ def train_hourly_xgboost() -> None:
     # Predictions
     test_pred = model.predict(dtest)
     pd.DataFrame({
-        "hour": splits["test"]["hour"].values,
-        "borough": splits["test"]["borough"].values,
+        "hour": splits["test"][test_mask]["hour"].values,
+        "borough": splits["test"][test_mask][geo_col].values,
         "y_true": y_test.values,
         "y_pred": test_pred,
-    }).to_csv(MODEL_DIR / "hourly_test_predictions.csv", index=False)
+    }).to_csv(model_dir / "hourly_test_predictions.csv", index=False)
 
     # Save model and importance
-    model.save_model(str(MODEL_DIR / "hourly_model.json"))
+    model.save_model(str(model_dir / "hourly_model.json"))
 
     importance = model.get_score(importance_type="gain")
     sorted_importance = dict(
         sorted(importance.items(), key=lambda x: x[1], reverse=True)
     )
-    with open(MODEL_DIR / "hourly_feature_importance.json", "w") as f:
+    with open(model_dir / "hourly_feature_importance.json", "w") as f:
         json.dump(sorted_importance, f, indent=2)
 
-    # Save borough mapping
-    with open(MODEL_DIR / "borough_mapping.json", "w") as f:
-        json.dump(borough_map, f, indent=2)
+    # Save geography mapping
+    with open(model_dir / "geo_mapping.json", "w") as f:
+        json.dump(geo_map, f, indent=2)
 
-    with open(MODEL_DIR / "hourly_best_params.json", "w") as f:
+    with open(model_dir / "hourly_best_params.json", "w") as f:
         json.dump(best_params, f, indent=2)
 
-    logger.info(f"Hourly XGBoost model saved to {MODEL_DIR}")
+    logger.info(f"Hourly XGBoost model saved to {model_dir}")
 
 
 def _run_optuna(
@@ -316,8 +337,13 @@ def _compute_shap(
     X: pd.DataFrame,
     feature_names: list[str],
     prefix: str,
+    model_dir: Path | None = None,
 ) -> None:
     """Compute and save SHAP values."""
+    if model_dir is None:
+        logger.warning("No model_dir provided, skipping SHAP save")
+        return
+
     try:
         import shap
 
@@ -336,12 +362,12 @@ def _compute_shap(
             sorted(shap_importance.items(), key=lambda x: x[1], reverse=True)
         )
 
-        with open(MODEL_DIR / f"{prefix}_shap_importance.json", "w") as f:
+        with open(model_dir / f"{prefix}_shap_importance.json", "w") as f:
             json.dump(shap_importance, f, indent=2)
 
         # Save raw SHAP values for plotting
         np.savez(
-            MODEL_DIR / f"{prefix}_shap_values.npz",
+            model_dir / f"{prefix}_shap_values.npz",
             shap_values=shap_values,
             feature_names=np.array(feature_names),
             X_sample=X_sample.values,
@@ -363,9 +389,14 @@ if __name__ == "__main__":
         required=True,
         help="Forecasting granularity",
     )
+    parser.add_argument(
+        "--city",
+        default=None,
+        help="City key (nyc/sf/la). Defaults to CITY env var.",
+    )
     args = parser.parse_args()
 
     if args.granularity == "daily":
-        train_daily_xgboost()
+        train_daily_xgboost(city=args.city)
     else:
-        train_hourly_xgboost()
+        train_hourly_xgboost(city=args.city)

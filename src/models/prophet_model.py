@@ -1,8 +1,9 @@
 """
 Prophet forecasting for EMS incidents.
 
-Supports both daily-citywide and hourly-by-borough granularities.
+Supports both daily-citywide and hourly-by-region granularities.
 Uses holidays, weather regressors, and COVID changepoint handling.
+Multi-city aware: pass ``city`` to each entry point or set the CITY env var.
 """
 import argparse
 import json
@@ -14,29 +15,29 @@ from prophet.serialize import model_to_json
 
 from config.logging_config import setup_logging
 from config.settings import (
-    BOROUGHS,
-    PROCESSED_DIR,
+    CITY,
     PROPHET_CHANGEPOINT_PRIOR_SCALE,
     PROPHET_SEASONALITY_MODE,
-    RAW_DIR,
     RANDOM_SEED,
-    RESULTS_DIR,
+    city_paths,
+    get_city_config,
 )
 from src.models.splits import split_daily, split_hourly
 
 logger = setup_logging("models.prophet")
 
-MODEL_DIR = RESULTS_DIR / "models" / "prophet"
 
-
-def train_daily_prophet() -> None:
+def train_daily_prophet(city: str | None = None) -> None:
     """Train Prophet on daily citywide incident counts."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    model_dir = paths["results_dir"] / "models" / "prophet"
+    model_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Training daily citywide Prophet model...")
+    logger.info("Training daily citywide Prophet model for %s...", city)
 
     # Load features
-    df = pl.read_parquet(PROCESSED_DIR / "features_daily_citywide.parquet")
+    df = pl.read_parquet(paths["processed_dir"] / "features_daily_citywide.parquet")
 
     # Prepare Prophet DataFrame (requires 'ds' and 'y' columns)
     pdf = df.select(
@@ -53,12 +54,12 @@ def train_daily_prophet() -> None:
     pdf["ds"] = pd.to_datetime(pdf["ds"])
 
     # Split
-    splits = split_daily(pdf)
+    splits = split_daily(pdf, city=city)
     train_df = splits["train"]
     val_df = splits["val"]
 
     # Build holiday DataFrame
-    holidays_df = _load_prophet_holidays()
+    holidays_df = _load_prophet_holidays(paths)
 
     # COVID lockdown as a special "holiday"
     covid_df = pd.DataFrame({
@@ -94,9 +95,11 @@ def train_daily_prophet() -> None:
         logger.info(f"  Added regressor: {col}")
 
     # Fill weather NaN for Prophet (it can't handle NaN in regressors)
+    # Use training medians for all splits to prevent data leakage
+    train_medians = {col: train_df[col].median() for col in weather_cols}
     for col in weather_cols:
-        train_df[col] = train_df[col].fillna(train_df[col].median())
-        val_df[col] = val_df[col].fillna(val_df[col].median())
+        train_df[col] = train_df[col].fillna(train_medians[col])
+        val_df[col] = val_df[col].fillna(train_medians[col])
 
     # Fit
     logger.info(f"Fitting on {len(train_df):,} training rows...")
@@ -113,12 +116,12 @@ def train_daily_prophet() -> None:
         "y_lower": val_forecast["yhat_lower"].values,
         "y_upper": val_forecast["yhat_upper"].values,
     })
-    val_results.to_csv(MODEL_DIR / "daily_val_predictions.csv", index=False)
+    val_results.to_csv(model_dir / "daily_val_predictions.csv", index=False)
 
     # Predict on full test set
     test_df = splits["test"]
     for col in weather_cols:
-        test_df[col] = test_df[col].fillna(test_df[col].median())
+        test_df[col] = test_df[col].fillna(train_medians[col])
 
     test_forecast = model.predict(test_df)
     test_results = pd.DataFrame({
@@ -128,10 +131,10 @@ def train_daily_prophet() -> None:
         "y_lower": test_forecast["yhat_lower"].values,
         "y_upper": test_forecast["yhat_upper"].values,
     })
-    test_results.to_csv(MODEL_DIR / "daily_test_predictions.csv", index=False)
+    test_results.to_csv(model_dir / "daily_test_predictions.csv", index=False)
 
     # Save model
-    with open(MODEL_DIR / "daily_model.json", "w") as f:
+    with open(model_dir / "daily_model.json", "w") as f:
         f.write(model_to_json(model))
 
     # Save component data for visualization
@@ -141,32 +144,42 @@ def train_daily_prophet() -> None:
         future[col] = future[col].fillna(future[col].median())
 
     components = model.predict(future)
-    components.to_csv(MODEL_DIR / "daily_components.csv", index=False)
+    components.to_csv(model_dir / "daily_components.csv", index=False)
 
-    logger.info(f"Daily Prophet model saved to {MODEL_DIR}")
+    logger.info(f"Daily Prophet model saved to {model_dir}")
 
 
-def train_hourly_prophet() -> None:
-    """Train Prophet on hourly per-borough incident counts."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+def train_hourly_prophet(city: str | None = None) -> None:
+    """Train Prophet on hourly per-region incident counts."""
+    city = city or CITY
+    paths = city_paths(city)
+    cfg = get_city_config(city)
+    model_dir = paths["results_dir"] / "models" / "prophet"
+    model_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Training hourly by-borough Prophet models...")
+    logger.info("Training hourly by-region Prophet models for %s...", city)
 
-    df = pl.read_parquet(PROCESSED_DIR / "features_hourly_borough.parquet")
-    holidays_df = _load_prophet_holidays()
+    df = pl.read_parquet(paths["processed_dir"] / "features_hourly_geo.parquet")
+    holidays_df = _load_prophet_holidays(paths)
 
-    for borough in BOROUGHS:
-        borough_key = borough.lower().replace(" / ", "_").replace(" ", "_")
-        logger.info(f"  Training Prophet for {borough}...")
+    # Determine regions: use config if available, otherwise discover from data
+    regions = cfg["regions"]
+    if regions is None:
+        regions = df["borough"].unique().sort().to_list()
+        logger.info("Discovered %d regions from data: %s", len(regions), regions)
 
-        borough_df = df.filter(pl.col("borough") == borough)
-        pdf = borough_df.select(
+    for region in regions:
+        region_key = region.lower().replace(" / ", "_").replace(" ", "_")
+        logger.info(f"  Training Prophet for {region}...")
+
+        region_df = df.filter(pl.col("borough") == region)
+        pdf = region_df.select(
             pl.col("hour").alias("ds"),
             pl.col("incident_count").alias("y"),
         ).to_pandas()
         pdf["ds"] = pd.to_datetime(pdf["ds"])
 
-        splits = split_hourly(pdf)
+        splits = split_hourly(pdf, city=city)
         train_df = splits["train"]
 
         model = Prophet(
@@ -194,22 +207,22 @@ def train_hourly_prophet() -> None:
             "y_upper": test_forecast["yhat_upper"].values,
         })
         test_results.to_csv(
-            MODEL_DIR / f"hourly_{borough_key}_test_predictions.csv", index=False
+            model_dir / f"hourly_{region_key}_test_predictions.csv", index=False
         )
 
-        with open(MODEL_DIR / f"hourly_{borough_key}_model.json", "w") as f:
+        with open(model_dir / f"hourly_{region_key}_model.json", "w") as f:
             f.write(model_to_json(model))
 
-        logger.info(f"    {borough} model saved.")
+        logger.info(f"    {region} model saved.")
 
-    logger.info("All hourly borough Prophet models trained.")
+    logger.info("All hourly region Prophet models trained.")
 
 
-def _load_prophet_holidays() -> pd.DataFrame | None:
+def _load_prophet_holidays(paths: dict) -> pd.DataFrame | None:
     """Load holidays in Prophet format."""
-    holidays_path = RAW_DIR / "holidays" / "holidays.csv"
+    holidays_path = paths["holidays_csv"]
     if not holidays_path.exists():
-        logger.warning("Holiday data not found")
+        logger.warning("Holiday data not found at %s", holidays_path)
         return None
 
     hdf = pl.read_csv(holidays_path, try_parse_dates=True)
@@ -232,9 +245,15 @@ if __name__ == "__main__":
         required=True,
         help="Forecasting granularity",
     )
+    parser.add_argument(
+        "--city",
+        type=str,
+        default=None,
+        help="City key (default: CITY env var)",
+    )
     args = parser.parse_args()
 
     if args.granularity == "daily":
-        train_daily_prophet()
+        train_daily_prophet(city=args.city)
     else:
-        train_hourly_prophet()
+        train_hourly_prophet(city=args.city)

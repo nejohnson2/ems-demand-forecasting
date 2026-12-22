@@ -1,110 +1,104 @@
 """
-Generate holiday calendar for 2005-2025.
+Generate holiday calendar for any configured city.
 
-Includes US federal holidays, NYC-specific events, and COVID period flags.
+Includes US federal holidays, city-specific events, and COVID period flags.
 """
+import argparse
 import datetime as dt
 
 import polars as pl
 import holidays as holidays_lib
 
 from config.logging_config import setup_logging
-from config.settings import (
-    COVID_LOCKDOWN_END,
-    COVID_LOCKDOWN_START,
-    COVID_PERIOD_END,
-    COVID_PERIOD_START,
-    RAW_DIR,
-)
+from config.settings import CITY, CITY_CONFIGS, get_city_config, city_paths
 
 logger = setup_logging("acquisition.holidays")
 
-HOLIDAYS_CSV = RAW_DIR / "holidays" / "holidays.csv"
 
-# NYC-specific recurring events (approximate dates)
-NYC_EVENTS = {
-    "NYC Marathon": lambda year: _first_sunday_in_november(year),
-    "Puerto Rican Day Parade": lambda year: _second_sunday_in_june(year),
-    "NYC Pride March": lambda year: _last_sunday_in_june(year),
+# ── Date calculation helpers ──────────────────────────────────────
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> dt.date:
+    """Return the nth occurrence of weekday (0=Mon, 6=Sun) in month."""
+    first = dt.date(year, month, 1)
+    days_ahead = (weekday - first.weekday()) % 7
+    first_occ = first + dt.timedelta(days=days_ahead)
+    return first_occ + dt.timedelta(weeks=n - 1)
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> dt.date:
+    """Return the last occurrence of weekday in month."""
+    # Start from end of month
+    if month == 12:
+        last_day = dt.date(year, 12, 31)
+    else:
+        last_day = dt.date(year, month + 1, 1) - dt.timedelta(days=1)
+    days_back = (last_day.weekday() - weekday) % 7
+    return last_day - dt.timedelta(days=days_back)
+
+
+# Mapping from event rule strings to date functions
+EVENT_RULES = {
+    "first_sunday_november": lambda y: _nth_weekday_of_month(y, 11, 6, 1),
+    "second_sunday_june": lambda y: _nth_weekday_of_month(y, 6, 6, 2),
+    "last_sunday_june": lambda y: _last_weekday_of_month(y, 6, 6),
+    "third_sunday_may": lambda y: _nth_weekday_of_month(y, 5, 6, 3),
+    "second_saturday_october": lambda y: _nth_weekday_of_month(y, 10, 5, 2),
+    "dec_31": lambda y: dt.date(y, 12, 31),
+    "jan_1": lambda y: dt.date(y, 1, 1),
 }
 
 
-def _first_sunday_in_november(year: int) -> dt.date:
-    """First Sunday in November."""
-    nov1 = dt.date(year, 11, 1)
-    days_until_sunday = (6 - nov1.weekday()) % 7
-    return nov1 + dt.timedelta(days=days_until_sunday)
-
-
-def _second_sunday_in_june(year: int) -> dt.date:
-    """Second Sunday in June."""
-    jun1 = dt.date(year, 6, 1)
-    days_until_sunday = (6 - jun1.weekday()) % 7
-    first_sunday = jun1 + dt.timedelta(days=days_until_sunday)
-    return first_sunday + dt.timedelta(days=7)
-
-
-def _last_sunday_in_june(year: int) -> dt.date:
-    """Last Sunday in June."""
-    jun30 = dt.date(year, 6, 30)
-    days_since_sunday = (jun30.weekday() + 1) % 7
-    return jun30 - dt.timedelta(days=days_since_sunday)
-
-
-def generate_holidays() -> None:
+def generate_holidays(city: str | None = None) -> None:
     """Generate comprehensive holiday calendar and save to CSV."""
-    HOLIDAYS_CSV.parent.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    cfg = get_city_config(city)
+    paths = city_paths(city)
+    holidays_csv = paths["holidays_csv"]
+    holidays_csv.parent.mkdir(parents=True, exist_ok=True)
 
-    years = range(2005, 2026)
+    start_year = int(cfg["data_start"][:4])
+    end_year = int(cfg["data_end"][:4])
+    years = range(start_year, end_year + 1)
+
     rows = []
 
     # US Federal holidays
     us_holidays = holidays_lib.US(years=years)
     for date, name in sorted(us_holidays.items()):
-        rows.append(
-            {
-                "date": date,
-                "holiday_name": name,
-                "is_federal": True,
-                "is_nyc_specific": False,
-            }
-        )
+        rows.append({
+            "date": date,
+            "holiday_name": name,
+            "is_federal": True,
+            "is_city_event": False,
+        })
 
-    # NYC-specific events
-    for event_name, date_fn in NYC_EVENTS.items():
+    # City-specific events
+    city_events = cfg.get("city_events", {})
+    for event_name, rule_key in city_events.items():
+        date_fn = EVENT_RULES.get(rule_key)
+        if date_fn is None:
+            logger.warning(f"Unknown event rule: {rule_key} for {event_name}")
+            continue
         for year in years:
             try:
                 event_date = date_fn(year)
-                rows.append(
-                    {
-                        "date": event_date,
-                        "holiday_name": event_name,
-                        "is_federal": False,
-                        "is_nyc_specific": True,
-                    }
-                )
+                rows.append({
+                    "date": event_date,
+                    "holiday_name": event_name,
+                    "is_federal": False,
+                    "is_city_event": True,
+                })
             except Exception:
                 logger.warning(f"Could not compute {event_name} for {year}")
-
-    # New Year's Eve (significant for EMS — spike in calls)
-    for year in years:
-        rows.append(
-            {
-                "date": dt.date(year, 12, 31),
-                "holiday_name": "New Year's Eve",
-                "is_federal": False,
-                "is_nyc_specific": True,
-            }
-        )
 
     # Build DataFrame
     df = pl.DataFrame(rows).sort("date")
 
-    # Add COVID period flags as a separate convenience
-    covid_lockdown_start = dt.date.fromisoformat(COVID_LOCKDOWN_START)
-    covid_lockdown_end = dt.date.fromisoformat(COVID_LOCKDOWN_END)
-    covid_period_start = dt.date.fromisoformat(COVID_PERIOD_START)
-    covid_period_end = dt.date.fromisoformat(COVID_PERIOD_END)
+    # Add COVID period flags
+    covid_lockdown_start = dt.date.fromisoformat(cfg["covid_lockdown"][0])
+    covid_lockdown_end = dt.date.fromisoformat(cfg["covid_lockdown"][1])
+    covid_period_start = dt.date.fromisoformat(cfg["covid_period"][0])
+    covid_period_end = dt.date.fromisoformat(cfg["covid_period"][1])
 
     df = df.with_columns(
         (
@@ -117,11 +111,17 @@ def generate_holidays() -> None:
         ).alias("is_covid_period"),
     )
 
-    df.write_csv(HOLIDAYS_CSV)
-    logger.info(f"Generated {len(df)} holiday entries → {HOLIDAYS_CSV}")
+    df.write_csv(holidays_csv)
+    logger.info(f"[{city}] Generated {len(df)} holiday entries → {holidays_csv}")
     logger.info(f"Federal holidays: {df.filter(pl.col('is_federal')).height}")
-    logger.info(f"NYC-specific events: {df.filter(pl.col('is_nyc_specific')).height}")
+    logger.info(f"City events: {df.filter(pl.col('is_city_event')).height}")
 
 
 if __name__ == "__main__":
-    generate_holidays()
+    parser = argparse.ArgumentParser(description="Generate holidays")
+    parser.add_argument(
+        "--city", default=CITY, choices=list(CITY_CONFIGS),
+        help="City to generate holidays for",
+    )
+    args = parser.parse_args()
+    generate_holidays(args.city)

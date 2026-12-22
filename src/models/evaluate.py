@@ -4,42 +4,35 @@ Model evaluation framework.
 Computes MAE, RMSE, MAPE, MASE, R² for all models.
 Includes naive baselines for comparison.
 """
+import argparse
 import json
 
 import numpy as np
 import pandas as pd
 
 from config.logging_config import setup_logging
-from config.settings import BOROUGHS, RESULTS_DIR
+from config.settings import CITY, city_paths, get_city_config
 
 logger = setup_logging("models.evaluate")
 
-MODEL_DIR = RESULTS_DIR / "models"
-EVAL_DIR = RESULTS_DIR / "evaluation"
 
-
-def evaluate_all() -> None:
+def evaluate_all(city: str | None = None) -> None:
     """Evaluate all trained models and create comparison table."""
-    EVAL_DIR.mkdir(parents=True, exist_ok=True)
+    city = city or CITY
+    paths = city_paths(city)
+    cfg = get_city_config(city)
+
+    model_dir = paths["results_dir"] / "models"
+    eval_dir = paths["results_dir"] / "evaluation"
+    eval_dir.mkdir(parents=True, exist_ok=True)
 
     results = []
 
     # ── Daily Citywide ────────────────────────────────────────────
     logger.info("Evaluating daily citywide models...")
 
-    # Prophet daily
-    prophet_daily = _load_predictions(MODEL_DIR / "prophet" / "daily_test_predictions.csv")
-    if prophet_daily is not None:
-        metrics = _compute_metrics(
-            prophet_daily["y_true"].values,
-            prophet_daily["y_pred"].values,
-            seasonal_period=7,
-        )
-        results.append({"model": "Prophet", "granularity": "Daily-Citywide", **metrics})
-        _save_model_metrics("prophet_daily", metrics)
-
     # XGBoost daily
-    xgb_daily = _load_predictions(MODEL_DIR / "xgboost" / "daily_test_predictions.csv")
+    xgb_daily = _load_predictions(model_dir / "xgboost" / "daily_test_predictions.csv")
     if xgb_daily is not None:
         metrics = _compute_metrics(
             xgb_daily["y_true"].values,
@@ -47,10 +40,10 @@ def evaluate_all() -> None:
             seasonal_period=7,
         )
         results.append({"model": "XGBoost", "granularity": "Daily-Citywide", **metrics})
-        _save_model_metrics("xgboost_daily", metrics)
+        _save_model_metrics("xgboost_daily", metrics, eval_dir)
 
     # OLS Regression daily
-    reg_daily = _load_predictions(MODEL_DIR / "regression" / "daily_test_predictions.csv")
+    reg_daily = _load_predictions(model_dir / "regression" / "daily_test_predictions.csv")
     if reg_daily is not None:
         metrics = _compute_metrics(
             reg_daily["y_true"].values,
@@ -58,10 +51,10 @@ def evaluate_all() -> None:
             seasonal_period=7,
         )
         results.append({"model": "OLS Regression", "granularity": "Daily-Citywide", **metrics})
-        _save_model_metrics("ols_daily", metrics)
+        _save_model_metrics("ols_daily", metrics, eval_dir)
 
     # Lasso daily
-    lasso_daily = _load_predictions(MODEL_DIR / "regression" / "daily_test_predictions_lasso.csv")
+    lasso_daily = _load_predictions(model_dir / "regression" / "daily_test_predictions_lasso.csv")
     if lasso_daily is not None:
         metrics = _compute_metrics(
             lasso_daily["y_true"].values,
@@ -69,33 +62,11 @@ def evaluate_all() -> None:
             seasonal_period=7,
         )
         results.append({"model": "Lasso", "granularity": "Daily-Citywide", **metrics})
-        _save_model_metrics("lasso_daily", metrics)
-
-    # LSTM daily
-    lstm_daily = _load_predictions(MODEL_DIR / "lstm" / "daily_test_predictions.csv")
-    if lstm_daily is not None:
-        metrics = _compute_metrics(
-            lstm_daily["y_true"].values,
-            lstm_daily["y_pred"].values,
-            seasonal_period=7,
-        )
-        results.append({"model": "LSTM", "granularity": "Daily-Citywide", **metrics})
-        _save_model_metrics("lstm_daily", metrics)
-
-    # TFT daily
-    tft_daily = _load_predictions(MODEL_DIR / "tft" / "daily_test_predictions.csv")
-    if tft_daily is not None:
-        metrics = _compute_metrics(
-            tft_daily["y_true"].values,
-            tft_daily["y_pred"].values,
-            seasonal_period=7,
-        )
-        results.append({"model": "TFT", "granularity": "Daily-Citywide", **metrics})
-        _save_model_metrics("tft_daily", metrics)
+        _save_model_metrics("lasso_daily", metrics, eval_dir)
 
     # Naive baselines for daily
     daily_y_true = None
-    for src in [prophet_daily, xgb_daily, reg_daily, lstm_daily, tft_daily]:
+    for src in [xgb_daily, reg_daily, lasso_daily]:
         if src is not None:
             daily_y_true = src["y_true"].values
             break
@@ -103,98 +74,64 @@ def evaluate_all() -> None:
         _add_naive_baselines(results, daily_y_true, "Daily-Citywide", seasonal_period=7)
 
     # ── Hourly by Borough ─────────────────────────────────────────
-    logger.info("Evaluating hourly by-borough models...")
+    regions = cfg.get("regions") or []
 
-    # Prophet hourly (per borough)
-    for borough in BOROUGHS:
-        borough_key = borough.lower().replace(" / ", "_").replace(" ", "_")
-        path = MODEL_DIR / "prophet" / f"hourly_{borough_key}_test_predictions.csv"
-        preds = _load_predictions(path)
-        if preds is not None:
+    if regions:
+        logger.info("Evaluating hourly by-borough models...")
+
+        # XGBoost hourly (global model, evaluate per borough)
+        xgb_hourly = _load_predictions(model_dir / "xgboost" / "hourly_test_predictions.csv")
+        if xgb_hourly is not None:
+            # Overall
             metrics = _compute_metrics(
-                preds["y_true"].values,
-                preds["y_pred"].values,
+                xgb_hourly["y_true"].values,
+                xgb_hourly["y_pred"].values,
                 seasonal_period=168,
             )
             results.append({
-                "model": f"Prophet ({borough_key})",
+                "model": "XGBoost (global)",
                 "granularity": "Hourly-Borough",
                 **metrics,
             })
+            _save_model_metrics("xgboost_hourly_global", metrics, eval_dir)
 
-    # XGBoost hourly (global model, evaluate per borough)
-    xgb_hourly = _load_predictions(MODEL_DIR / "xgboost" / "hourly_test_predictions.csv")
-    if xgb_hourly is not None:
-        # Overall
-        metrics = _compute_metrics(
-            xgb_hourly["y_true"].values,
-            xgb_hourly["y_pred"].values,
-            seasonal_period=168,
-        )
-        results.append({
-            "model": "XGBoost (global)",
-            "granularity": "Hourly-Borough",
-            **metrics,
-        })
-        _save_model_metrics("xgboost_hourly_global", metrics)
+            # Per borough
+            for borough in regions:
+                borough_key = borough.lower().replace(" / ", "_").replace(" ", "_")
+                mask = xgb_hourly["borough"] == borough
+                if mask.sum() > 0:
+                    borough_preds = xgb_hourly[mask]
+                    metrics = _compute_metrics(
+                        borough_preds["y_true"].values,
+                        borough_preds["y_pred"].values,
+                        seasonal_period=168,
+                    )
+                    results.append({
+                        "model": f"XGBoost ({borough_key})",
+                        "granularity": "Hourly-Borough",
+                        **metrics,
+                    })
 
-        # Per borough
-        for borough in BOROUGHS:
-            borough_key = borough.lower().replace(" / ", "_").replace(" ", "_")
-            mask = xgb_hourly["borough"] == borough
-            if mask.sum() > 0:
-                borough_preds = xgb_hourly[mask]
-                metrics = _compute_metrics(
-                    borough_preds["y_true"].values,
-                    borough_preds["y_pred"].values,
-                    seasonal_period=168,
-                )
-                results.append({
-                    "model": f"XGBoost ({borough_key})",
-                    "granularity": "Hourly-Borough",
-                    **metrics,
-                })
-
-    # OLS Regression hourly
-    reg_hourly = _load_predictions(MODEL_DIR / "regression" / "hourly_test_predictions.csv")
-    if reg_hourly is not None:
-        metrics = _compute_metrics(
-            reg_hourly["y_true"].values,
-            reg_hourly["y_pred"].values,
-            seasonal_period=168,
-        )
-        results.append({"model": "OLS Regression (global)", "granularity": "Hourly-Borough", **metrics})
-
-    # LSTM hourly
-    lstm_hourly = _load_predictions(MODEL_DIR / "lstm" / "hourly_test_predictions.csv")
-    if lstm_hourly is not None:
-        metrics = _compute_metrics(
-            lstm_hourly["y_true"].values,
-            lstm_hourly["y_pred"].values,
-            seasonal_period=168,
-        )
-        results.append({"model": "LSTM (global)", "granularity": "Hourly-Borough", **metrics})
-
-    # TFT hourly
-    tft_hourly = _load_predictions(MODEL_DIR / "tft" / "hourly_test_predictions.csv")
-    if tft_hourly is not None:
-        metrics = _compute_metrics(
-            tft_hourly["y_true"].values,
-            tft_hourly["y_pred"].values,
-            seasonal_period=168,
-        )
-        results.append({"model": "TFT (global)", "granularity": "Hourly-Borough", **metrics})
+        # OLS Regression hourly
+        reg_hourly = _load_predictions(model_dir / "regression" / "hourly_test_predictions.csv")
+        if reg_hourly is not None:
+            metrics = _compute_metrics(
+                reg_hourly["y_true"].values,
+                reg_hourly["y_pred"].values,
+                seasonal_period=168,
+            )
+            results.append({"model": "OLS Regression (global)", "granularity": "Hourly-Borough", **metrics})
 
     # ── Comparison Table ──────────────────────────────────────────
     if results:
         comparison = pd.DataFrame(results)
-        comparison.to_csv(EVAL_DIR / "model_comparison.csv", index=False)
+        comparison.to_csv(eval_dir / "model_comparison.csv", index=False)
         logger.info(f"\nModel Comparison:")
         logger.info(f"\n{comparison.to_string(index=False)}")
     else:
         logger.warning("No model predictions found to evaluate.")
 
-    logger.info(f"Evaluation results saved to {EVAL_DIR}")
+    logger.info(f"Evaluation results saved to {eval_dir}")
 
 
 def _compute_metrics(
@@ -277,11 +214,18 @@ def _load_predictions(path) -> pd.DataFrame | None:
     return None
 
 
-def _save_model_metrics(name: str, metrics: dict) -> None:
+def _save_model_metrics(name: str, metrics: dict, eval_dir) -> None:
     """Save individual model metrics to JSON."""
-    with open(EVAL_DIR / f"{name}_metrics.json", "w") as f:
+    with open(eval_dir / f"{name}_metrics.json", "w") as f:
         json.dump(metrics, f, indent=2)
 
 
 if __name__ == "__main__":
-    evaluate_all()
+    parser = argparse.ArgumentParser(description="Evaluate all trained models")
+    parser.add_argument(
+        "--city",
+        default=None,
+        help="City key (nyc/sf/seattle). Defaults to CITY env var.",
+    )
+    args = parser.parse_args()
+    evaluate_all(city=args.city)
